@@ -59,7 +59,8 @@ _DEVICE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _AUTHENTICATION_CODES = frozenset(
     {"KT-CT-1111", "KT-CT-1134", "KT-CT-1135", "KT-CT-1139", "KT-CT-1143", "OE-0103"}
 )
-_TOKEN_CODES = _AUTHENTICATION_CODES | {"KT-CT-1124"}
+_TOKEN_EXPIRED_CODE = "KT-CT-1124"
+_TOKEN_CODES = _AUTHENTICATION_CODES | {_TOKEN_EXPIRED_CODE}
 _RATE_LIMIT_CODE = "KT-CT-1199"
 
 # States in which a device cannot have a plan. That integration also leaves out
@@ -194,6 +195,10 @@ def _parse_time(value: object) -> datetime:
         # A naive time could be read as UTC or as local time; an hour's error
         # around a clock change would put the tightened band in the wrong slot.
         raise OctopusProtocolError(f"dispatch time {value!r} has no UTC offset")
+    if not 2000 < parsed.year < 9999:
+        # A stand-in for "no time". Changing its time zone or taking the lead time
+        # from it can overflow, the second on the control loop.
+        raise OctopusProtocolError(f"dispatch time {value!r} is out of range")
     return parsed.astimezone(timezone.utc)
 
 
@@ -488,11 +493,17 @@ class OctopusClient:
         Any other error keeps it. Octopus limits token requests per account, so
         answering "Too many requests" with a new token made matters worse.
         """
-        kept = self._token if time.monotonic() < self._token_renew_at else None
+        # A new token is used whatever its expiry says. With this machine's clock
+        # wrong, every one looked expired, and each query asked for another.
+        current = self._token_new or time.monotonic() < self._token_renew_at
+        kept = self._token if current else None
         value = self._post(query, kept or self._obtain_token())
         errors, codes = self._errors(value)
-        # A token issued a moment ago is not what is wrong.
-        if codes & _TOKEN_CODES and not self._token_new:
+        # A token issued a moment ago is not what is wrong, nor one that has just
+        # been answered, unless it has expired since: "Unauthorized" for a single
+        # device would otherwise cost a token at every refresh.
+        suspect = {_TOKEN_EXPIRED_CODE} if self._token_answered else _TOKEN_CODES
+        if codes & suspect and not self._token_new:
             value = self._post(query, self._obtain_token())
             errors, codes = self._errors(value)
         if _RATE_LIMIT_CODE in codes:
@@ -604,7 +615,8 @@ class OctopusClient:
         except OctopusAuthError:
             raise
         except OctopusError as exc:
-            if not self.credentials.device_ids:
+            # Without a token the plans would only ask for one again.
+            if not self.credentials.device_ids or self._token is None:
                 raise
             devices = self.credentials.device_ids
             problems.append(f"the device list could not be read: {exc}")

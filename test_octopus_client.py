@@ -234,6 +234,65 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(len(fake.queries), 2)
             self.assertEqual(fake.token_requests, 1)
 
+    def test_no_token_is_asked_for_twice_in_a_refresh(self):
+        with FakeOctopusApi(devices=("car-1", "charger-2")) as fake:
+            for error in (TOO_MANY, ("KT-CT-1000", "Something went wrong.")):
+                fake.errors["token"] = error
+                fake.token_requests = 0
+                client = client_for(fake, device_ids=list(fake.devices))
+                with self.subTest(error), self.assertRaises(OctopusError):
+                    client.read_plan()
+                # The saved devices are for when the listing alone fails.
+                self.assertEqual(fake.token_requests, 1)
+            fake.errors.clear()
+            # As when this machine's clock is ahead of Octopus's.
+            with patch("octopus_client._jwt_lifetime_s", return_value=0.0):
+                client = client_for(fake)
+                for refresh in (1, 2):
+                    fake.token_requests = 0
+                    with self.subTest("clock", refresh=refresh):
+                        self.assertIsNone(client.read_plan().error)
+                        self.assertEqual(fake.token_requests, 1)
+
+    def test_a_device_the_key_may_not_read_costs_no_token(self):
+        with FakeOctopusApi(devices=("car", "other")) as fake:
+            fake.plan_device_charge("car", 600, 1800)
+            fake.errors["other"] = ("KT-CT-1111", "Unauthorized.")
+            client = client_for(fake)
+            for _ in range(3):
+                plan = client.read_plan()
+                self.assertEqual(len(plan.windows), 1)
+                self.assertIn("1 of 2 devices gave no plan", plan.error or "")
+            self.assertEqual(fake.token_requests, 1)
+
+    def test_a_token_that_expires_part_way_through_is_renewed(self):
+        with FakeOctopusApi(devices=("car", "charger")) as fake:
+            fake.plan_charge(600, 1800)
+            client = client_for(fake)
+            client.read_plan()
+            read = client._planned_dispatches
+
+            def expire_first(device: str) -> list[ChargeWindow]:
+                if device == "car":
+                    fake.expire_tokens()
+                return read(device)
+
+            with patch.object(client, "_planned_dispatches", expire_first):
+                plan = client.read_plan()
+            self.assertIsNone(plan.error)
+            self.assertEqual(len(plan.windows), 2)
+            self.assertEqual(fake.token_requests, 2)
+
+    def test_a_date_that_stands_for_no_time_loses_one_device_only(self):
+        times = ("0001-01-01T00:00:00+05:00", "2026-09-27T22:00:00Z", "9999-12-31T23:59:59Z")
+        for start, end in (times[:2], times[1:]):
+            with self.subTest(start), FakeOctopusApi(devices=("bad", "car")) as fake:
+                fake.plan_charge(600, 1800)
+                fake.device_dispatches["bad"] = [{"start": start, "end": end, "type": "SMART"}]
+                plan = client_for(fake).read_plan()
+                self.assertEqual(len(plan.windows), 1)
+                self.assertIn("out of range", plan.error or "")
+
     def test_http_429_is_a_rate_limit(self):
         with FakeOctopusApi() as fake:
             client = client_for(fake)
@@ -759,6 +818,8 @@ class LoginTests(unittest.TestCase):
                     self.assertIn(wanted, last)
                     self.assertNotIn("Traceback", result.stderr)
                     self.assertNotIn(FAKE_API_KEY, result.stdout + result.stderr)
+            # Nor is the key left behind under another name.
+            self.assertFalse(Path(f"{directory}.tmp").exists())
 
     def test_a_malformed_key_is_rejected_before_any_request(self):
         with tempfile.TemporaryDirectory() as directory, FakeOctopusApi() as fake:

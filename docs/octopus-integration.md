@@ -55,14 +55,18 @@ Octopus Energy integration uses:
   to be answered with a new token and the same query again. The codes that mean
   the token or the key are the ones the Home Assistant integration uses. Octopus
   publishes no list, so a token that got nothing but errors in one refresh is
-  also replaced at the next.
+  also replaced at the next. One refresh asks for one token at most, even with this
+  machine's clock so far ahead that every token looks expired. A token that has just
+  been answered is replaced only if Octopus says it has expired: "Unauthorized" for
+  one device is about that device.
 - `viewer { accounts { number } }` finds the account, once, in `octopus-login`.
 - `devices(accountNumber)` lists the enrolled devices on every refresh, not
   only at sign-in. Octopus gives a car a new device ID when it is enrolled
   again (deleted and re-added in the Octopus app, for one) and answers the old
   ID with an empty plan rather than an error, so a saved ID can't be trusted.
   The list is saved back to the credentials file when it changes. If this one
-  query fails, the saved list is used for that refresh and `last_error` says so;
+  query fails, the saved list is used for that refresh and `last_error` says so,
+  unless there is no token to read the plans with either;
   an account with no device keeps the last plan and reports the error. A device
   whose `status.currentState` is `RETIRED`, `AUTHENTICATION_PENDING` or
   `AUTHENTICATION_FAILED` cannot have a plan and is left out. Every other state is
@@ -145,7 +149,7 @@ early. A narrow band costs some export; a relaxed one can cost the charge.
 | A started charge disappears from the plan | Kept until its planned end. Octopus can drop or shorten a running dispatch while the car is still charging |
 | A charge is withdrawn during its lead-in | Honoured: it had not started |
 | Consecutive half-hour slots | Merged, so the band is not relaxed for an instant at each boundary |
-| A dispatch time without a UTC offset | The whole response is rejected; a naive time is an hour out either side of a clock change |
+| A dispatch time without a UTC offset, or in a year that stands for no time (1 or 9999) | That device's whole plan is rejected; a naive time is an hour out either side of a clock change |
 | API key refused | Reported in `last_error` and tried again; the known plan is kept |
 | No token issued for another reason | The same, without saying that the key was refused |
 

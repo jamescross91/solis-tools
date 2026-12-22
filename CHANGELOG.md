@@ -42,9 +42,9 @@ versioning](https://semver.org/spec/v2.0.0.html).
 
 - "Too many requests" from Octopus is no longer answered with a new token and the
   same query again, which more than doubled the requests. Only a refused token is
-  replaced, and a refused token request says that the API key was refused only
-  when it was. The plan as Octopus sent it (`dispatches`) is kept after such a
-  failure, as the windows already were.
+  replaced, at most once per refresh, and a refused token request says that the API
+  key was refused only when it was. The plan as Octopus sent it (`dispatches`) is
+  kept after such a failure, as the windows already were.
 - One Octopus device without a plan, such as an old car still listed on the
   account, no longer loses the plan of every other one or stops `octopus-login`
   from saving the key. Retired devices and unfinished enrolments are left out.
