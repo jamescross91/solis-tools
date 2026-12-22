@@ -20,7 +20,8 @@ versioning](https://semver.org/spec/v2.0.0.html).
   failed read after an unclean stop, a restart while charging, or a configured
   maximum lowered below it, and in the last case the monitor would not start
   again. The rules are in `docs/architecture.md`, "Who owns a limit".
-- Voltage control works on a data logger that takes up to almost 4 s to answer.
+- Voltage control works on a data logger that takes up to almost 3 s to answer, or
+  4 s with `--timeout 5`.
   From about 1.4 s a reply every increase, and from 2.1 s every reduction, was
   refused as too old and handled as a lost connection, so the only Modbus
   session was dropped again and again and a low voltage was never answered.
@@ -36,6 +37,15 @@ versioning](https://semver.org/spec/v2.0.0.html).
   with the reason, until it is back in range. It used to stop the monitor. So
   did a change made during an unconfirmed write, which also kept it from
   starting again.
+- A limit change that a data logger shows only a few seconds later, or two in a
+  row with no answer, is recognised as the monitor's own. It could be taken for a
+  limit set in the Solis app and then left in place for good.
+- A write the inverter refuses is held and tried again instead of dropping the
+  connection each time.
+- Stopping before a limit left reduced by an earlier unclean stop has been read
+  says that it is still reduced.
+- Voltage control works on a slow data logger that refuses block reads. Every
+  voltage was too old to act on from 2 s a reply.
 - An emergency cut at low voltage brings the battery's charging back in steps.
   The cut stopped the charging, that read as the end of it, and the full limit
   came straight back: the supply dropped under its minimum about every 20

@@ -168,6 +168,13 @@ class Plant:
         self.unanswered: int | None = None
         # Until then it acknowledges a write and does nothing.
         self.ignores_writes_until = -math.inf
+        # It answers a write with an exception and does nothing.
+        self.refuses_writes: Any = lambda t: False
+        # It has no block reads: each span has to be asked for on its own.
+        self.refuses_blocks = False
+        # The data logger answers a read of a limit from its memory for this long.
+        self.shows_after_s = 0.0
+        self.shown_before: dict[int, tuple[float, int]] = {}
         self.on_kill: Any = lambda: None
 
     def kill(self) -> None:
@@ -276,6 +283,9 @@ def modbus_client(plant: Plant) -> type:
             if address == plant.unanswered:
                 plant.clock.now += 12
                 raise ModbusIOException("no answer")
+            if plant.refuses_blocks and address == 33251 and count > 1:
+                plant.clock.now += plant.scenario.reply_s / 2
+                return types.SimpleNamespace(isError=lambda: True, exception_code=3, registers=[])
             grid, volts = plant.advance()
             bank = {33000: 1, 35000: 0x2010, 33095: 3, 33139: 50}
             bank[33073] = bank[33251] = round(volts * 10)
@@ -308,9 +318,12 @@ def modbus_client(plant: Plant) -> type:
             if plant.refuses_holding_reads(plant.clock.now):
                 plant.faults.append(plant.clock.now)
                 return types.SimpleNamespace(isError=lambda: True, exception_code=6, registers=[])
-            reply = plant.reply([plant.registers[address]])
+            value = plant.registers[address]
+            written_at, before = plant.shown_before.get(address, (-math.inf, value))
+            late = plant.clock.now - written_at < plant.shows_after_s
+            reply = plant.reply([before if late and value == plant.believed[address] else value])
             if not reply.isError():
-                plant.believed[address] = reply.registers[0]
+                plant.believed[address] = value
             return reply
 
         def write_register(self, address: int, value: int, device_id: int) -> Any:
@@ -328,7 +341,11 @@ def modbus_client(plant: Plant) -> type:
                     plant.believed.get(address),
                 )
             )
+            if plant.refuses_writes(plant.clock.now):
+                plant.clock.now += plant.scenario.reply_s / 2
+                return types.SimpleNamespace(isError=lambda: True, exception_code=6, registers=[])
             plant.believed[address] = value
+            plant.shown_before[address] = (plant.clock.now, plant.registers[address])
             taken = min(value, plant.most_accepted.get(address, value))
             if plant.clock.now >= plant.ignores_writes_until:
                 plant.registers[address] = taken
@@ -464,6 +481,7 @@ def run_once(plant: Plant, directory: Path, seconds: float, arguments: tuple[str
                 "reason": control["reason"],
                 "events": [event["message"] for event in control.get("recent_events", ())],
                 "failures": health.consecutive_failures,
+                "registers": dict(plant.registers),
             }
         )
 
@@ -570,7 +588,8 @@ def check_emergencies(test: unittest.TestCase, plant: Plant, ends: list[float]) 
                 continue
             if write.at <= at:
                 value = write.value
-            elif write.at <= deadline and write.value < write.before:
+            # One the data logger does not show yet is still being followed.
+            if at - plant.shows_after_s <= write.at <= deadline and write.value < write.before:
                 cut = True
         test.assertTrue(
             cut or value == FLOOR[register],
@@ -634,6 +653,9 @@ def run_seed(test: unittest.TestCase, seed: int, directory: Path) -> int:
         scenario.cloud = lambda t: kind if fails < t < fails + lasts else "up"
         priority = car.choice(["battery", "ev", "balanced"])
         arguments += ("--hypervolt-enable", "--ev-priority", priority)
+    memory = random.Random(f"logger {seed}")
+    if memory.random() < 0.25:
+        plant.shows_after_s = memory.uniform(0.5, 4)
     ends: list[float] = []
     lives = rng.choice([0, 0, 1, 2, 3])
     for _ in range(lives):
@@ -646,7 +668,8 @@ def run_seed(test: unittest.TestCase, seed: int, directory: Path) -> int:
         stopped = run(plant, directory, rng.uniform(100, 600), arguments)
         plant.kill_at, plant.kill_on_write = math.inf, None
         ends.append(clock.now)
-        test.assertIn(stopped.code, ("killed", 130), stopped.stderr)
+        if stopped.samples or not plant.faults:  # The link may be down for all of it.
+            test.assertIn(stopped.code, ("killed", 130), stopped.stderr)
         if stopped.code == 130 and plant.registers != plant.limits:
             test.assertRegex(stopped.stderr, "baseline restoration (deferred|failed)")
         clock.now += rng.uniform(1, 60)
@@ -660,6 +683,9 @@ def run_seed(test: unittest.TestCase, seed: int, directory: Path) -> int:
         ("--idle-interval", "5", *arguments),
     )
     test.assertEqual(last.code, 130, last.stderr)
+    if clear:
+        # Already back while it was running, not only on the way out.
+        test.assertEqual(last.samples[-1]["registers"], plant.limits)
     if not any(fault > last.ended_at - 60 for fault in plant.faults):
         test.assertEqual(plant.registers, plant.limits, last.stderr)
     elif plant.registers != plant.limits:
@@ -898,6 +924,58 @@ class OwnershipTests(HouseTestCase):
         taken = [w for w in plant.writes if w.at >= 20]
         self.assertLess(taken[0].at, 22)
         self.assertEqual(plant.registers, plant.limits)
+
+    def test_a_cut_that_shows_late_is_not_taken_for_the_households(self):
+        # The data logger answers from memory for two seconds after a write. Our
+        # own cut, once it showed, was adopted as the household's new limit.
+        for reply_s in (0.05, 1.0):
+            with self.subTest(reply_s=reply_s):
+                self.clock = VirtualTime()
+                plant = self.low_supply(until=60, reply_s=reply_s)
+                plant.shows_after_s = 2.0
+                result = self.run_for(plant, 1_500)
+                self.assertTrue([w for w in plant.writes if w.value < w.before])
+                self.assertEqual(result.samples[-1]["registers"], plant.limits)
+                events = " ".join(e for s in result.samples for e in s["events"])
+                self.assertNotIn("adopted as new baseline", events)
+                self.assertEqual(plant.connections, 1)
+
+    def test_a_run_that_never_connects_says_what_an_earlier_one_left(self):
+        # The hub looks for these words, and otherwise reports a clean stop.
+        plant = self.house(link_down=lambda t: True)
+        self.left_behind(plant, last_commanded_import_raw=60)
+        result = run_once(plant, self.directory, 5, ())
+        self.assertEqual(result.code, "exit 1")
+        self.assertIn(
+            "voltage control shutdown: import: baseline restoration deferred", result.stderr
+        )
+        self.assertNotIn("export", result.stderr)
+
+    def test_a_refused_write_is_held_and_not_a_lost_connection(self):
+        plant = self.low_supply(until=300)
+        plant.refuses_writes = lambda t: t < 60
+        result = self.run_for(plant, 1_500)
+        self.assertEqual(plant.connections, 1)
+        self.assertEqual([s["error"] for s in result.samples if s["error"]], [])
+        held = next(s for s in result.samples if s["at"] > 20)
+        self.assertIn("the inverter refused to write register 43488", held["reason"])
+        self.assertTrue([w for w in plant.writes if 60 < w.at < 62], "the cut was given up")
+        self.assertEqual(result.samples[-1]["registers"], plant.limits)
+
+    def test_a_slow_logger_without_block_reads_still_gets_its_limit_back(self):
+        # The voltage used to be asked for first, so it was always 5 s old.
+        plant = self.low_supply(until=60, reply_s=2.5)
+        plant.refuses_blocks = True
+        result = self.run_for(plant, 1_500)
+        self.assertTrue([w for w in plant.writes if w.value < w.before])
+        self.assertEqual(result.samples[-1]["registers"], plant.limits)
+
+    def test_a_baseline_the_inverter_will_not_take_is_not_written_every_few_seconds(self):
+        plant = self.low_supply(until=60)
+        plant.most_accepted = {IMPORT: 120}
+        self.run_for(plant, 3_600)
+        asked = [w for w in plant.writes if w.value == 140]
+        self.assertIn(len(asked), range(5, 25))
 
     def test_a_value_the_inverter_will_not_take_in_full_is_not_a_lost_connection(self):
         plant = self.house(base_v=lambda t: 240.0, charge_kw=lambda t: 15.5)

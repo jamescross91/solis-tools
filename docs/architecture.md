@@ -318,6 +318,14 @@ ours to hand back. It stays outstanding until the baseline is back in the
 register or the household sets another limit, whatever else happens in between: a
 refused write, a lost connection, an emergency on the other limit, a restart.
 
+`sent_raws` holds the values this program has sent that the register has not been
+seen to settle on: the reply was lost, or the write was answered and the register
+still showed its old value, as a data logger that answers reads from memory
+would. Any of them may turn up later, and is then ours, not the household's. They
+are remembered until the last one shows, or until a read a minute after they were
+sent, and across a restart. While there are any, the limit counts as outstanding,
+and a household value equal to one of them cannot be told apart from it.
+
 **The household always wins.** The register is read before every write. A value
 that is neither the old one nor the one being written was set in the Solis app
 (or by an installer), so it becomes the baseline and also the most this program
@@ -341,7 +349,8 @@ request.
 | On the way out | As a raise, but at any voltage: without the monitor, the household's own limit is what should be in force. |
 
 So a data logger can take almost 4 s to answer and still have its limits
-raised; the two reads before a write used to count against the same sample,
+raised, given a `--timeout` above that (a reply that takes longer than the
+timeout, 3 s by default, counts as lost); the two reads before a write used to count against the same sample,
 which stopped raises at 1.4 s a reply and cuts at 2.1 s.
 
 **An emergency** reads the live register first, so the cut is counted from a
@@ -359,9 +368,11 @@ A flow in the other direction takes over at once.
 taken by the inverter) and `JournalError` (the recovery record cannot be
 written) hold the limit, say why, and try again. They are deliberately not
 connection errors: the link is fine, and dropping the only Modbus session over
-one can leave a data logger refusing connections for minutes. Only a write whose
-outcome is unknown drops the link, and the register is read before anything else
-is written.
+one can leave a data logger refusing connections for minutes. A write the inverter
+answers with an exception is one of these. Only a write whose outcome is unknown
+drops the link, and the register is read before anything else is written. A
+baseline the inverter will not take is asked for less and less often, down to
+every five minutes.
 
 **The journal.** No limit is moved without a record on disk of the baseline and
 the value about to be written, with one exception: the baseline itself, which
@@ -374,7 +385,11 @@ household's.
 
 **If a limit cannot be handed back** the monitor says so: as an event and in the
 stream while running, and on stderr as `baseline restoration deferred` or
-`baseline restoration failed` when stopping. The hub looks for those words.
+`baseline restoration failed` when stopping. The hub looks for those words. A run
+that stops before it has read a limit an earlier one left reduced says so too. An
+export limit whose validation record has since gone cannot be written, so it stays
+in the journal as owed, and is reported at every stop, until export control is
+validated again.
 
 `test_simulated_plant.py` runs `main()` against a simulated house and checks
 these promises over seeded random runs of slow, lost and refused replies, kills,

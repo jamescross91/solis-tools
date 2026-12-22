@@ -19,6 +19,7 @@ from solis_poll import (
     Reading,
     VoltageControlRuntime,
     VoltageHistoryStore,
+    WriteNotTaken,
     control_event,
 )
 from voltage_control import (
@@ -789,6 +790,139 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
         self.assertFalse(actuator.command(9_000, 1)[0])
         self.assertIsNone(actuator.uncertain_raw)
         self.assertEqual(client.writes, [90])
+
+    def test_two_unanswered_writes_are_both_remembered_as_ours(self):
+        """The first of them arrived and the second did not. Remembering only
+        the last made the first look like a limit set by the household."""
+        client = FakeClient()
+        actuator = ImportLimitActuator(client, 1_000, 14_000, 5)  # type: ignore[arg-type]
+        actuator.capture()
+        with patch.object(
+            client, "read_peak_shaving_limit_raw", side_effect=ConnectionError("no answer")
+        ):
+            with self.assertRaises(ConnectionError):
+                actuator.command(8_000, 0, emergency=True)
+            with patch.object(client, "set_peak_shaving_limit_raw", side_effect=ConnectionError):
+                with self.assertRaises(ConnectionError):
+                    actuator.command(6_000, 1, emergency=True)
+        self.assertEqual(client.raw, 80)
+        self.assertIsNone(actuator.synchronise_external(500))
+        self.assertEqual((actuator.baseline_raw, actuator.commanded_w), (100, 8_000))
+        self.assertEqual(actuator.restore(501), (True, "captured baseline restored"))
+        self.assertEqual(client.raw, 100)
+        self.assertFalse(actuator.outstanding)
+        # And from here on 6 kW is the household's to set.
+        client.raw = 60
+        self.assertEqual(actuator.synchronise_external(502), (100, 60))
+
+    def test_a_later_shallower_cut_does_not_take_back_a_deeper_one(self):
+        client = FakeClient()
+        actuator = ImportLimitActuator(client, 1_000, 14_000, 5)  # type: ignore[arg-type]
+        actuator.capture()
+        with patch.object(client, "read_peak_shaving_limit_raw", return_value=100):
+            for watts, now in ((6_000, 0.0), (8_000, 0.5)):
+                with self.assertRaises(WriteNotTaken):
+                    actuator.command(watts, now, emergency=True)
+        self.assertEqual(client.writes, [60, 60])
+
+    def test_an_emergency_asks_again_past_a_bound_the_inverter_stopped_at(self):
+        """The bound is only a guess: the household may have set that value in
+        between, and five minutes is too long to go without a cut."""
+        client = FakeClient()
+        actuator = ImportLimitActuator(client, 1_000, 14_000, 5)  # type: ignore[arg-type]
+        actuator.capture()
+        with patch.object(client, "read_peak_shaving_limit_raw", return_value=80):
+            self.assertTrue(actuator.command(6_000, 0, emergency=True)[0])
+        client.raw = 80
+        self.assertFalse(actuator.command(6_000, 5, emergency=True)[0])
+        self.assertTrue(actuator.command(6_000, 16, emergency=True)[0])
+        self.assertEqual(client.writes, [60, 60])
+
+    def test_a_stop_while_a_write_is_being_settled_leaves_it_outstanding(self):
+        client = FakeClient()
+        actuator = ImportLimitActuator(client, 1_000, 14_000, 5)  # type: ignore[arg-type]
+        actuator.capture()
+        with patch.object(
+            client, "read_peak_shaving_limit_raw", side_effect=[100, ConnectionError("lost")]
+        ):
+            with self.assertRaises(ConnectionError):
+                actuator.command(8_000, 0)
+
+        def stopped(_: int) -> None:
+            raise KeyboardInterrupt  # SIGTERM during the journal's fsync.
+
+        actuator.after_write = stopped
+        with self.assertRaises(KeyboardInterrupt):
+            actuator.synchronise_external(1)
+        self.assertTrue(actuator.outstanding)
+
+    def test_a_restart_remembers_every_value_that_may_still_arrive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "journal.json"
+            sent = {"unsettled_import_raws": [80], "pending_import_raw": 60}
+            ControllerJournal(path).start(
+                "old", 100, 50, 100, 50, "old", **sent, import_voltage_cut=True
+            )
+            client = FakeClient()
+            client.raw = 80  # The first of the two arrived.
+            for _ in range(2):  # The first of these is killed before it writes.
+                runtime = VoltageControlRuntime(
+                    client, DynamicVoltageConfiguration(enabled=True), 5, path, None, 30
+                )  # type: ignore[arg-type]
+                runtime.initialise(reading(0, "Idle"), 0)
+                self.assertEqual(runtime.import_actuator.baseline_raw, 100)
+                self.assertTrue(runtime.controller.holds_cut("import", 1))
+                runtime.journal.close()
+            runtime.shutdown()
+            self.assertEqual(client.raw, 100)
+
+    def test_stopping_before_the_limits_are_read_says_what_is_still_owed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "journal.json"
+            ControllerJournal(path).start("old", 100, 50, 60, 50, "old")
+            before = path.read_bytes()
+            messages = VoltageControlRuntime(
+                FakeClient(),  # type: ignore[arg-type]
+                DynamicVoltageConfiguration(enabled=True),
+                5,
+                path,
+                None,
+                30,
+            ).shutdown()
+            self.assertEqual(len(messages), 1)
+            self.assertIn("import: baseline restoration deferred", messages[0])
+            self.assertIn("return it to 10 kW", messages[0])
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_an_export_limit_behind_a_locked_gate_stays_owed(self):
+        """Without the validation record nothing may write it, and starting
+        again used to record the reduced limit as the household's."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "journal.json"
+            ControllerJournal(path).start("old", 100, 50, 100, 10, "old")
+            client = FakeClient()
+            client.export_raw = 10
+
+            def run(validated: bool) -> list[str]:
+                runtime = VoltageControlRuntime(
+                    client,  # type: ignore[arg-type]
+                    DynamicVoltageConfiguration(
+                        enabled=True, export_enabled=validated, export_control_validated=validated
+                    ),
+                    5,
+                    path,
+                    None,
+                    30,
+                )
+                runtime.update(reading(0, "Idle"), time.monotonic(), time.time())
+                return runtime.shutdown()
+
+            for _ in range(2):
+                self.assertIn("export: baseline restoration deferred", run(False)[0])
+                self.assertEqual(client.export_raw, 10)
+            run(True)
+            self.assertEqual(client.export_raw, 50)
+            self.assertEqual(run(False), [])
 
     def test_expired_voltage_during_capture_prevents_recovery_write(self):
         # Start-up only reads; the restore waits for a voltage it can judge.

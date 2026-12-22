@@ -10,6 +10,7 @@ import json
 import math
 import os
 import tempfile
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from pathlib import Path
@@ -1376,6 +1377,7 @@ class ControllerJournal:
         last_import_raw: int,
         last_export_raw: int,
         timestamp: str,
+        /,  # So that `extra` can replace any of these.
         **extra: Any,
     ) -> dict[str, Any]:
         value: dict[str, Any] = {
@@ -1394,8 +1396,25 @@ class ControllerJournal:
         self.write(value)
         return value
 
-    def update_command(self, value: dict[str, Any], mode: str, raw: int, timestamp: str) -> None:
+    @staticmethod
+    def _set_unsettled(value: dict[str, Any], mode: str, raws: Sequence[int]) -> None:
+        """Values sent earlier that may still turn up in the register. Without
+        them a restart would take one for a limit set by the household."""
+        if raws:
+            value[f"unsettled_{mode}_raws"] = list(raws)
+        else:
+            value.pop(f"unsettled_{mode}_raws", None)
+
+    def update_command(
+        self,
+        value: dict[str, Any],
+        mode: str,
+        raw: int,
+        timestamp: str,
+        unsettled: Sequence[int] = (),
+    ) -> None:
         value.pop(f"pending_{mode}_raw", None)
+        self._set_unsettled(value, mode, unsettled)
         value[f"last_commanded_{mode}_raw"] = raw
         value[f"{mode}_control_was_active"] = True
         value["timestamp"] = timestamp
@@ -1410,7 +1429,12 @@ class ControllerJournal:
         self.write(value)
 
     def prepare_command(
-        self, value: dict[str, Any], mode: str, raw: int, voltage_cut: bool = False
+        self,
+        value: dict[str, Any],
+        mode: str,
+        raw: int,
+        voltage_cut: bool = False,
+        unsettled: Sequence[int] = (),
     ) -> None:
         """Record a write that is about to be sent. `value` changes only once
         the record is on disk, because without one nothing is sent."""
@@ -1420,8 +1444,10 @@ class ControllerJournal:
             f"{mode}_voltage_cut": voltage_cut,
             "clean_shutdown": False,
         }
+        self._set_unsettled(record, mode, unsettled)
         self.write(record)
         value.update(record)
+        self._set_unsettled(value, mode, unsettled)
 
     def mark_clean(self, value: dict[str, Any], timestamp: str) -> None:
         value["clean_shutdown"] = True
