@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fake_hypervolt import FakeHypervoltCloud
 from hypervolt_client import (
@@ -195,7 +196,159 @@ class ClientLifecycleTests(unittest.TestCase):
                 client.connect()
 
 
+def http_reply(body: bytes, length: int | None = None) -> bytes:
+    size = len(body) if length is None else length
+    return f"HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n".encode("ascii") + body
+
+
+class BadReplyTests(unittest.TestCase):
+    """Every way the cloud can answer badly is a HypervoltError.
+
+    Anything else ends the poller, and the voltage protection with it."""
+
+    def test_an_unusable_login_reply_is_an_authentication_error(self):
+        replies = {
+            "cut short": http_reply(b'{"access_token": "a"', length=400),
+            "not HTTP": b"SSH-2.0-OpenSSH_9.9\r\n",
+            "no fields": http_reply(b"{}"),
+            "not an object": http_reply(b"[1]"),
+            "null fields": http_reply(
+                b'{"access_token": "a", "refresh_token": "b", "expires_in": null}'
+            ),
+            "not text": http_reply(b"\xff\xfe\xfd"),
+        }
+        for name, reply in replies.items():
+            with self.subTest(name), FakeHypervoltCloud() as fake:
+                fake.raw_replies["token"] = reply
+                with self.assertRaises(HypervoltAuthError):
+                    make_client(fake).connect()
+
+    def test_an_unusable_charger_list_is_an_authentication_error(self):
+        for body in (b"[]", b'{"chargers": 3}', b'{"chargers": {"id": 1}}', b"\xff"):
+            with self.subTest(body), FakeHypervoltCloud() as fake:
+                fake.raw_replies["chargers"] = http_reply(body)
+                with self.assertRaises(HypervoltAuthError):
+                    make_client(fake).connect()
+
+    def test_a_new_token_is_kept_from_a_reply_that_is_otherwise_unusable(self):
+        # The old one may already have been spent.
+        with FakeHypervoltCloud() as fake:
+            fake.raw_replies["token"] = http_reply(b'{"refresh_token": "new"}')
+            client = make_client(fake)
+            with self.assertRaises(HypervoltAuthError) as raised:
+                client.connect()
+            self.assertEqual(client.credentials.refresh_token, "new")
+            self.assertNotIn("new", str(raised.exception))
+
+    def test_a_reset_during_the_login_leaves_no_half_open_connection(self):
+        with FakeHypervoltCloud() as fake:
+            client = make_client(fake)
+            with patch.object(HypervoltClient, "_send", side_effect=ConnectionResetError("reset")):
+                with self.assertRaises(HypervoltProtocolError):
+                    client.connect()
+            # Used to be ValueError: select on a closed socket.
+            with self.assertRaises(HypervoltError):
+                client.poll()
+
+    def test_a_ping_that_cannot_be_answered_is_a_lost_connection(self):
+        with FakeHypervoltCloud() as fake:
+            client = make_client(fake)
+            client.connect()
+            self.addCleanup(client.close)
+            with patch.object(client._sync_ws, "_send_frame", side_effect=BrokenPipeError("gone")):
+                fake.send_raw(b"\x89\x00")
+                deadline = time.monotonic() + 2
+                with self.assertRaisesRegex(HypervoltProtocolError, "gone"):
+                    while time.monotonic() < deadline:
+                        client.poll()
+                        time.sleep(0.01)
+
+
+class SavingTests(unittest.TestCase):
+    """The login service may accept a refresh token only once."""
+
+    def test_a_rotated_token_is_saved_before_the_websocket_is_tried(self):
+        with FakeHypervoltCloud() as fake:
+            saved: list[str] = []
+            client = make_client(
+                fake, on_credentials_changed=lambda c: saved.append(c.refresh_token)
+            )
+            client.charger_id = fake.charger_id
+            client.api_port = _free_port()
+            with self.assertRaises(HypervoltProtocolError):
+                client.connect()
+            self.assertEqual(saved, [fake.refresh_token])
+
+    def test_a_failed_save_does_not_stop_the_connection_and_is_tried_again(self):
+        with FakeHypervoltCloud() as fake:
+            attempts: list[str | None] = []
+
+            def save(credentials: HypervoltCredentials) -> None:
+                attempts.append(credentials.charger_id)
+                if len(attempts) < 3:
+                    raise OSError("disk full")
+
+            client = make_client(fake, on_credentials_changed=save)
+            self.addCleanup(client.close)
+            client.connect()
+            self.assertEqual(attempts, [None, fake.charger_id])
+            for _ in range(2):
+                client.close()
+                client.connect()
+            # Saved once it could be, and not again: nothing had changed.
+            self.assertEqual(len(attempts), 3)
+
+    def test_the_access_token_is_dropped_when_the_login_is_answered_by_a_close(self):
+        with FakeHypervoltCloud() as fake:
+            client = make_client(fake)
+            self.addCleanup(client.close)
+
+            def connect_until_lost() -> None:
+                client.connect()
+                deadline = time.monotonic() + 2
+                with self.assertRaises(HypervoltProtocolError):
+                    while time.monotonic() < deadline:
+                        client.poll()
+                        if client.state.max_current_ma is not None:
+                            fake.drop_all_connections()
+                        time.sleep(0.01)
+
+            connect_until_lost()  # An ordinary drop: the token is still good.
+            fake.close_after_login = True
+            connect_until_lost()
+            self.assertEqual(len(fake.token_requests), 1)
+            with self.assertRaises(HypervoltProtocolError):
+                client.connect()
+                while True:
+                    client.poll()
+            self.assertEqual(len(fake.token_requests), 2)
+
+
 class TelemetryAndControlTests(unittest.TestCase):
+    def test_half_a_message_does_not_hold_up_the_caller(self):
+        with FakeHypervoltCloud() as fake:
+            client = make_client(fake)
+            self.addCleanup(client.close)
+            client.connect()
+            # Until the fake has answered, its own frames could land in the middle.
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and client.state.max_current_ma is None:
+                client.poll()
+                time.sleep(0.01)
+            body = b'{"params": {"max_current": 20000}}'
+            fake.send_raw(b"\x81" + bytes([len(body)]) + body[:10])
+            for _ in range(5):
+                time.sleep(0.02)
+                started = time.monotonic()
+                client.poll()
+                self.assertLess(time.monotonic() - started, 0.5)
+            fake.send_raw(body[10:])
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and client.state.max_current_ma != 20000:
+                client.poll()
+                time.sleep(0.01)
+            self.assertEqual(client.state.max_current_ma, 20000)
+
     def test_charging_state_arrives_on_poll_and_expires_when_stale(self):
         with FakeHypervoltCloud() as fake:
             client = make_client(fake)
@@ -311,6 +464,7 @@ class TelemetryAndControlTests(unittest.TestCase):
     def test_malformed_values_are_ignored_rather_than_stored(self):
         client = HypervoltClient(HypervoltCredentials(refresh_token="unused"))
         client._apply_message('{"charging": "yes", "true_milli_amps": "lots"}')
+        client._apply_message('{"max_current": NaN, "watt_hours": Infinity}')
         client._apply_message("not json")
         client._apply_message("[1, 2, 3]")
         self.assertIsNone(client.state.charging)

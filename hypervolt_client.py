@@ -11,7 +11,7 @@ is aware of and has not objected to. Hypervolt does not document or support
 this interface, so a failure here should be read as "the vendor changed
 something", not "the network blipped" — see docs/hypervolt-integration.md.
 
-The standard library has no WebSocket client, so `_WebSocket` hand-rolls the
+The standard library has no WebSocket client, so `HypervoltWebSocket` hand-rolls the
 RFC 6455 handshake and frame format rather than adding a dependency for it,
 in the same spirit as this project's hand-rolled Modbus framing elsewhere. It
 supports exactly what this client needs and nothing else: masked
@@ -25,14 +25,15 @@ import base64
 import hashlib
 import http.client
 import json
+import math
 import os
 import secrets
-import select
 import socket
 import ssl
 import struct
 import time
 import urllib.parse
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -120,6 +121,9 @@ class HypervoltCredentials:
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as destination:
             destination.write(payload)
+            destination.flush()
+            # The token this replaces may already have been spent.
+            os.fsync(destination.fileno())
         os.replace(temporary, path)
 
 
@@ -155,7 +159,7 @@ class HypervoltState:
         return now - self.updated_monotonic <= stale_age_s
 
 
-class _WebSocket:
+class HypervoltWebSocket:
     """A minimal RFC 6455 client: masked text frames out, text frames in.
 
     Fragmented (multi-frame) messages are not supported. Hypervolt's JSON
@@ -164,7 +168,12 @@ class _WebSocket:
     happens, via HypervoltProtocolError.
     """
 
-    frame_timeout_s = 3.0
+    # The control loop waits for a send, which only ever blocks when the peer has
+    # stopped reading for long enough to fill the socket's buffer.
+    send_timeout_s = 1.0
+    # Far above any message Hypervolt sends. A length read from a corrupt stream
+    # would otherwise be collected for as long as anything kept arriving.
+    max_frame_bytes = 1 << 20
 
     def __init__(self, host: str, port: int, connect_timeout_s: float, *, use_tls: bool = True):
         raw = socket.create_connection((host, port), timeout=connect_timeout_s)
@@ -230,15 +239,6 @@ class _WebSocket:
         result, self._buffer = self._buffer[:index], self._buffer[index:]
         return result
 
-    def _read_exact(self, count: int) -> bytes:
-        while len(self._buffer) < count:
-            chunk = self._recv()
-            if not chunk:
-                raise HypervoltProtocolError("Hypervolt websocket closed unexpectedly")
-            self._buffer += chunk
-        result, self._buffer = self._buffer[:count], self._buffer[count:]
-        return result
-
     @staticmethod
     def _masked(payload: bytes) -> bytes:
         mask = secrets.token_bytes(4)
@@ -263,51 +263,71 @@ class _WebSocket:
             header += struct.pack(">Q", length)
         self.sock.sendall(bytes(header) + self._masked(payload))
 
-    def poll_recv(self, timeout: float) -> str | None:
-        """Return the next text message if one is already available, else None.
+    def poll_recv(self) -> str | None:
+        """Return the next whole text message, or None if there is not one yet.
 
-        Only waits `timeout` seconds for the FIRST byte of a new frame — once
-        any byte of one has arrived, the rest is read with a fixed short
-        timeout instead, because a frame that starts arriving over a live TCP
-        connection finishes in milliseconds; a stall partway through means
-        something is wrong with the connection, not that the frame is merely
-        slow, and is treated as a protocol error rather than silently
-        resumed on the next call.
+        Never waits. A frame that has only partly arrived stays in the buffer
+        until the rest does; if it never does, no frame completes and the
+        client's silence limit ends the connection.
         """
-        if not self._buffer:
-            ready, _, _ = select.select([self.sock], [], [], timeout)
-            if not ready:
-                return None
-        previous_timeout = self.sock.gettimeout()
-        self.sock.settimeout(self.frame_timeout_s)
-        try:
-            return self._recv_frame()
-        finally:
-            self.sock.settimeout(previous_timeout)
+        while True:
+            frame = self._take_frame()
+            if frame is None:
+                if not self._receive_waiting():
+                    return None
+                continue
+            fin, opcode, payload = frame
+            self.last_frame_monotonic = time.monotonic()
+            if not fin:
+                raise HypervoltProtocolError("a fragmented Hypervolt websocket message arrived")
+            if opcode == 0x8:
+                raise HypervoltProtocolError("Hypervolt websocket was closed by the server")
+            if opcode == 0x9:  # ping
+                try:
+                    self._send_frame(0xA, payload)
+                except OSError as exc:
+                    raise HypervoltProtocolError(
+                        f"Hypervolt websocket connection lost: {exc}"
+                    ) from exc
+            elif opcode == 0x1:
+                return payload.decode("utf-8", "replace")
+            # Anything else, a pong included, only proves the peer is there.
 
-    def _recv_frame(self) -> str | None:
-        first_two = self._read_exact(2)
-        fin = first_two[0] & 0x80
-        opcode = first_two[0] & 0x0F
-        length = first_two[1] & 0x7F
+    def _receive_waiting(self) -> bool:
+        """Buffer what has already arrived; False when that is nothing."""
+        self.sock.settimeout(0)
+        try:
+            chunk = self.sock.recv(65536)
+        except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+            return False
+        except OSError as exc:
+            raise HypervoltProtocolError(f"Hypervolt websocket connection lost: {exc}") from exc
+        finally:
+            self.sock.settimeout(self.send_timeout_s)
+        if not chunk:
+            raise HypervoltProtocolError("Hypervolt websocket closed unexpectedly")
+        self._buffer += chunk
+        return True
+
+    def _take_frame(self) -> tuple[bool, int, bytes] | None:
+        """Remove one whole frame from the buffer: (last fragment, opcode, payload)."""
+        buffer = self._buffer
+        if len(buffer) < 2:
+            return None
         # Per RFC 6455 the server must not mask its frames; a compliant
         # Hypervolt server never sets this bit, so it is not checked here.
-        if length == 126:
-            length = struct.unpack(">H", self._read_exact(2))[0]
-        elif length == 127:
-            length = struct.unpack(">Q", self._read_exact(8))[0]
-        payload = self._read_exact(length) if length else b""
-        self.last_frame_monotonic = time.monotonic()
-        if not fin:
-            raise HypervoltProtocolError("a fragmented Hypervolt websocket message arrived")
-        if opcode == 0x8:
-            raise HypervoltProtocolError("Hypervolt websocket was closed by the server")
-        if opcode == 0x9:  # ping
-            self._send_frame(0xA, payload)
+        length, start = buffer[1] & 0x7F, 2
+        if length >= 126:
+            start = 4 if length == 126 else 10
+            if len(buffer) < start:
+                return None
+            length = int.from_bytes(buffer[2:start], "big")
+        if length > self.max_frame_bytes:
+            raise HypervoltProtocolError(f"a {length} byte Hypervolt websocket frame was announced")
+        if len(buffer) < start + length:
             return None
-        if opcode != 0x1:  # pong or anything else this client does not act on
-            return None
-        return payload.decode("utf-8", "replace")
+        self._buffer = buffer[start + length :]
+        return bool(buffer[0] & 0x80), buffer[0] & 0x0F, buffer[start : start + length]
 
     def close(self) -> None:
         try:
@@ -322,10 +342,21 @@ class HypervoltClient:
 
     `connect()` performs the (blocking) login and websocket handshakes; call
     it once at startup and again after any error from `poll()` or a command
-    method, mirroring how SolisClient is reconnected in the main poll loop.
-    `poll()` is non-blocking and safe to call every cycle: it drains whatever
-    has arrived and returns immediately, never waiting for new data.
+    method. A caller that cannot wait runs its first half, `open_connection()`,
+    on another thread and passes the result to `use_connection()` on its own:
+    the first touches only the credentials and access token, everything else
+    here only the connection in use and `state`. `poll()` is non-blocking and
+    safe to call every cycle: it drains whatever has arrived and returns
+    immediately, never waiting for new data.
+
+    `on_credentials_changed` is called as soon as the refresh token rotates or
+    the charger is found, on the thread that is connecting. The login service
+    may not accept the old token again, so waiting for the rest of the connection
+    to succeed first could lose the account. If it raises OSError the client
+    carries on with the credentials it holds and calls again at the next attempt.
     """
+
+    max_messages_per_poll = 200
 
     def __init__(
         self,
@@ -337,8 +368,11 @@ class HypervoltClient:
         api_host: str = _API_HOST,
         api_port: int = 443,
         use_tls: bool = True,
+        on_credentials_changed: Callable[[HypervoltCredentials], None] | None = None,
     ):
         self.credentials = credentials
+        self.on_credentials_changed = on_credentials_changed
+        self._saved = (credentials.refresh_token, credentials.charger_id)
         self.timeout = timeout
         self.token_host = token_host
         self.token_port = token_port
@@ -349,8 +383,10 @@ class HypervoltClient:
         self.state = HypervoltState()
         self._access_token: str | None = None
         self._access_token_expires_at = 0.0
-        self._sync_ws: _WebSocket | None = None
+        self._sync_ws: HypervoltWebSocket | None = None
         self._last_ping_at = 0.0
+        # Whether the connection in use has delivered a message yet.
+        self.heard = False
         self.keepalive_ping_s = KEEPALIVE_PING_S
         self.silent_limit_s = SILENT_LIMIT_S
 
@@ -372,9 +408,34 @@ class HypervoltClient:
             }
         ).encode("ascii")
         response = self._token_request(body)
-        self._access_token = response["access_token"]
-        self.credentials.refresh_token = response["refresh_token"]
-        self._access_token_expires_at = time.monotonic() + float(response["expires_in"])
+        # First, whatever is wrong with the rest: the old token may be spent.
+        # OAuth lets a server leave this out, meaning the old one still stands.
+        refresh_token = response.get("refresh_token")
+        if isinstance(refresh_token, str) and refresh_token:
+            self.credentials.refresh_token = refresh_token
+            self._save_credentials()
+        access_token = response.get("access_token")
+        try:
+            lifetime_s = float(response["expires_in"])
+        except (KeyError, TypeError, ValueError):
+            lifetime_s = None
+        if not isinstance(access_token, str) or not access_token or lifetime_s is None:
+            # The reply is not quoted: it holds the tokens.
+            raise HypervoltAuthError(
+                "Hypervolt's login service sent a reply without a usable token"
+            )
+        self._access_token = access_token
+        self._access_token_expires_at = time.monotonic() + lifetime_s
+
+    def _save_credentials(self) -> None:
+        current = (self.credentials.refresh_token, self.credentials.charger_id)
+        if self.on_credentials_changed is None or current == self._saved:
+            return
+        try:
+            self.on_credentials_changed(self.credentials)
+        except OSError:
+            return
+        self._saved = current
 
     def _token_request(self, body: bytes) -> dict[str, Any]:
         connection = self._http_connection(self.token_host, self.token_port)
@@ -394,10 +455,16 @@ class HypervoltClient:
                 raise HypervoltAuthError(
                     f"Hypervolt login was refused (HTTP {response.status}): {payload[:200]!r}"
                 )
-            return json.loads(payload)
-        except OSError as exc:
+            reply = json.loads(payload)
+            if not isinstance(reply, dict):
+                raise HypervoltAuthError("Hypervolt's login service sent an unexpected reply")
+            return reply
+        except HypervoltError:
+            raise  # An OSError too, but it already says what went wrong.
+        except (OSError, http.client.HTTPException) as exc:
+            # HTTPException is a reply cut short or that is not HTTP at all.
             raise HypervoltAuthError(f"could not reach Hypervolt's login service: {exc}") from exc
-        except json.JSONDecodeError as exc:
+        except ValueError as exc:
             raise HypervoltAuthError(
                 f"Hypervolt's login service sent an unreadable reply: {exc}"
             ) from exc
@@ -425,9 +492,11 @@ class HypervoltClient:
             if not chargers:
                 raise HypervoltAuthError("this Hypervolt account has no chargers")
             return str(chargers[0]["id"])
-        except OSError as exc:
+        except HypervoltError:
+            raise
+        except (OSError, http.client.HTTPException) as exc:
             raise HypervoltAuthError(f"could not reach Hypervolt's API: {exc}") from exc
-        except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
+        except (ValueError, LookupError, TypeError, AttributeError) as exc:
             raise HypervoltAuthError(f"could not read the Hypervolt charger list: {exc}") from exc
         finally:
             connection.close()
@@ -445,30 +514,49 @@ class HypervoltClient:
         charger_id = self._discover_charger_id()
         self.charger_id = charger_id
         self.credentials.charger_id = charger_id
+        self._save_credentials()
         return charger_id
 
     def connect(self) -> None:
+        self.use_connection(self.open_connection())
+
+    def open_connection(self) -> HypervoltWebSocket:
+        """Sign in and open the websocket, however long that takes."""
+        self._save_credentials()  # Again, if the last attempt could not.
         self._ensure_access_token()
         if self.charger_id is None:
             self.discover_charger_id()
         self.credentials.charger_id = self.charger_id
-        self._sync_ws = self._open(f"/ws/charger/{self.charger_id}/sync")
-        self._login(self._sync_ws)
+        ws = self._open(f"/ws/charger/{self.charger_id}/sync")
         try:
-            self._send(self._sync_ws, {"method": "sync.snapshot"})
+            self._send(
+                ws, {"method": "login", "params": {"token": self._access_token, "version": 3}}
+            )
+            self._send(ws, {"method": "sync.snapshot"})
         except OSError as exc:
-            self.close()
+            ws.close()
             raise HypervoltProtocolError(f"Hypervolt websocket connection lost: {exc}") from exc
-        self._last_ping_at = time.monotonic()
+        return ws
+
+    def use_connection(self, ws: HypervoltWebSocket) -> None:
+        """Take over a connection from `open_connection()`, which never waits."""
+        ws.sock.settimeout(ws.send_timeout_s)
+        self._sync_ws = ws
+        self.heard = False
+        # The silence limit counts from here: the reply may have been waiting
+        # for a caller that was busy.
+        self._last_ping_at = ws.last_frame_monotonic = time.monotonic()
         self.state.connected = True
         self.state.charger_id = self.charger_id
 
-    def _open(self, path: str) -> _WebSocket:
+    def _open(self, path: str) -> HypervoltWebSocket:
         # A socket error is the charger's cloud being unreachable, and must
         # say so: left bare, it read as the inverter being unreachable to the
         # poller, which reports every OSError as a Modbus connection failure.
         try:
-            ws = _WebSocket(self.api_host, self.api_port, self.timeout, use_tls=self.use_tls)
+            ws = HypervoltWebSocket(
+                self.api_host, self.api_port, self.timeout, use_tls=self.use_tls
+            )
         except OSError as exc:
             raise HypervoltProtocolError(f"could not reach Hypervolt's API: {exc}") from exc
         try:
@@ -486,25 +574,23 @@ class HypervoltClient:
             raise
         return ws
 
-    def _login(self, ws: _WebSocket) -> None:
-        try:
-            self._send(
-                ws, {"method": "login", "params": {"token": self._access_token, "version": 3}}
-            )
-        except OSError as exc:
-            ws.close()
-            raise HypervoltProtocolError(f"Hypervolt websocket connection lost: {exc}") from exc
-
     def close(self) -> None:
         if self._sync_ws is not None:
             self._sync_ws.close()
         self._sync_ws = None
         self.state.connected = False
 
+    def _lost(self) -> None:
+        """Close a connection that failed on its own."""
+        if not self.heard:
+            # Closed without a word after the login: perhaps it was the token.
+            self._access_token = None
+        self.close()
+
     # --- wire helpers -----------------------------------------------------
 
     @staticmethod
-    def _send(ws: _WebSocket, message: dict[str, Any]) -> None:
+    def _send(ws: HypervoltWebSocket, message: dict[str, Any]) -> None:
         envelope = {"id": str(int(time.time() * 1_000_000)), **message}
         ws.send_text(json.dumps(envelope))
 
@@ -531,25 +617,30 @@ class HypervoltClient:
                 groups.extend(item for item in value if isinstance(item, dict))
         return groups
 
+    @staticmethod
+    def _is_number(value: Any) -> bool:
+        # Python's JSON reader accepts NaN and Infinity, which cannot be rounded.
+        return isinstance(value, (int, float)) and math.isfinite(value)
+
     def _apply_message(self, text: str) -> None:
         try:
             message = json.loads(text)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             return
         applied = False
         for update in self._updates(message):
             # A malformed value is ignored rather than stored, so a vendor
             # change cannot put a string where the controller does arithmetic.
-            if isinstance(update.get("max_current"), (int, float)):
+            if self._is_number(update.get("max_current")):
                 self.state.max_current_ma = round(update["max_current"])
                 applied = True
             if isinstance(update.get("charging"), bool):
                 self.state.charging = update["charging"]
                 applied = True
-            if isinstance(update.get("true_milli_amps"), (int, float)):
+            if self._is_number(update.get("true_milli_amps")):
                 self.state.true_milli_amps = max(0, round(update["true_milli_amps"]))
                 applied = True
-            if isinstance(update.get("watt_hours"), (int, float)):
+            if self._is_number(update.get("watt_hours")):
                 self.state.watt_hours = max(0, round(update["watt_hours"]))
                 applied = True
         if applied:
@@ -567,19 +658,21 @@ class HypervoltClient:
         ws = self._sync_ws
         if ws is None:
             raise HypervoltError("poll() called before connect()")
-        while True:
-            try:
-                text = ws.poll_recv(0.0)
-            except HypervoltProtocolError:
-                self.close()
-                raise
-            if text is None:
-                break
-            self._apply_message(text)
+        try:
+            # A bound, so that a flood cannot hold the caller.
+            for _ in range(self.max_messages_per_poll):
+                text = ws.poll_recv()
+                if text is None:
+                    break
+                self.heard = True
+                self._apply_message(text)
+        except HypervoltProtocolError:
+            self._lost()
+            raise
         now = time.monotonic()
         silent_s = now - ws.last_frame_monotonic
         if silent_s > self.silent_limit_s:
-            self.close()
+            self._lost()
             raise HypervoltProtocolError(
                 f"Hypervolt sent nothing for {silent_s:.0f} s; reconnecting"
             )
@@ -588,7 +681,7 @@ class HypervoltClient:
             try:
                 ws.ping()
             except OSError as exc:
-                self.close()
+                self._lost()
                 raise HypervoltProtocolError(f"Hypervolt websocket connection lost: {exc}") from exc
         return self.state
 

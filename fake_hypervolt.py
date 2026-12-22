@@ -109,6 +109,11 @@ class FakeHypervoltCloud:
         # Stop sending anything, pongs included, without closing: the
         # connection a network blip leaves looking open.
         self.silent = False
+        # Send these bytes for the login ("token") or the charger list
+        # ("chargers") and close, whatever was asked.
+        self.raw_replies: dict[str, bytes] = {}
+        # Accept the websocket, then close it on the first message.
+        self.close_after_login = False
         self.token_requests: list[dict[str, str]] = []
         self.applied: list[dict[str, object]] = []
         self._lock = threading.Lock()
@@ -154,6 +159,13 @@ class FakeHypervoltCloud:
                 connection.close()
             except OSError:
                 pass
+
+    def send_raw(self, data: bytes) -> None:
+        """Send bytes that need not be a whole frame, or a valid one."""
+        with self._lock:
+            connections = list(self._sync_conns)
+        for connection in connections:
+            connection.sendall(data)
 
     def set_charging(
         self, charging: bool, *, true_milli_amps: int = 0, watt_hours: int = 0
@@ -235,7 +247,10 @@ class FakeHypervoltCloud:
         connection.sendall(response + body)
 
     def _serve_http(self, connection: socket.socket, method: str, path: str, body: bytes) -> None:
-        if method == "POST" and path.startswith("/realms/"):
+        raw = self.raw_replies.get("token" if method == "POST" else "chargers")
+        if raw is not None:
+            connection.sendall(raw)
+        elif method == "POST" and path.startswith("/realms/"):
             self._handle_token(connection, body)
         elif method == "GET" and path.startswith("/users/me"):
             chargers = [{"id": self.charger_id, "model": "Home 3 Pro"}] if self.charger_id else []
@@ -297,6 +312,8 @@ class FakeHypervoltCloud:
                     return
                 opcode, payload = frame
                 if opcode == 0x8:
+                    return
+                if self.close_after_login:
                     return
                 if self.silent:
                     continue
