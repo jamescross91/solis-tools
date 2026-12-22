@@ -32,8 +32,7 @@ public protocol HubTransport: Sendable {
 public final class URLSessionHubTransport: HubTransport {
     typealias Dial = @Sendable (URLRequest, URLSession) -> any HubSocket
 
-    private let secure = HubSession.make(HubSession.standard())
-    private let direct = HubSession.make(HubSession.direct())
+    private let sessions = HubSessions()
     private let prover: HubProver
     private let dial: Dial
 
@@ -46,12 +45,6 @@ public final class URLSessionHubTransport: HubTransport {
         self.dial = dial
     }
 
-    deinit {
-        // A session retains its delegate until it is invalidated.
-        secure.finishTasksAndInvalidate()
-        direct.finishTasksAndInvalidate()
-    }
-
     public func open(_ endpoint: HubEndpoint, headers: [String: String]) async throws -> any HubSocket {
         var request = URLRequest(url: endpoint.webSocketURL)
         for (name, value) in headers {
@@ -59,10 +52,10 @@ public final class URLSessionHubTransport: HubTransport {
         }
         switch endpoint.baseURL.scheme?.lowercased() {
         case "https":
-            return dial(request, secure)
+            return dial(request, sessions.session(for: request))
         case "http":
             do {
-                return try await prover.open(request, for: endpoint) { dial($0, direct) }
+                return try await prover.open(request, for: endpoint) { dial($0, sessions.session(for: $0)) }
             } catch let error as URLError {
                 // In the words a failed connection has always been reported in.
                 throw error.code == .timedOut

@@ -378,6 +378,14 @@ final class HubProverTests: XCTestCase {
         var request = URLRequest(url: URL(string: "http://10.0.0.5:8765/v1/tariff")!)
         let bare = await thrown { _ = try await bench.http.fetch(request) }
         XCTAssertEqual(bare as? HubIdentityError, .notProven(host: "10.0.0.5"))
+        // Anyone can make the proof for an empty token, and the body may hold a
+        // password.
+        bench.network.put(.hub(token: ""), at: "10.0.0.5")
+        for header in ["Bearer ", "Bearer", "Basic \(token)"] {
+            request.setValue(header, forHTTPHeaderField: "Authorization")
+            let empty = await thrown { _ = try await bench.http.fetch(request) }
+            XCTAssertEqual(empty as? HubIdentityError, .notProven(host: "10.0.0.5"), header)
+        }
         request.url = URL(string: "ftp://10.0.0.5/v1/tariff")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         let strange = await thrown { _ = try await bench.http.fetch(request) }

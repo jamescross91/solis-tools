@@ -19,14 +19,12 @@ final class HubProver: @unchecked Sendable {
     /// One for the app, so that every client learns of a network change and a
     /// burst of requests from several of them costs one check.
     static let shared: HubProver = {
-        let prover = HubProver(
-            ask: { try await HubSession.data(for: $0, in: questions) }
-        )
+        let prover = HubProver(ask: { try await questions.data(for: $0) })
         prover.watchNetwork()
         return prover
     }()
 
-    private static let questions = HubSession.make(HubSession.direct())
+    private static let questions = HubSessions()
 
     /// Long enough for the tariff, plan and history of one refresh, and too
     /// short to walk from home to a network that has the same addresses.
@@ -87,20 +85,20 @@ final class HubProver: @unchecked Sendable {
 
     // MARK: Sending
 
-    /// Sends `request` by `secure` if it is https, and by `direct`, to the
-    /// address that proved itself, if it is http.
+    /// Sends `request` as it is if it is https, and to the address that proved
+    /// itself if it is http.
     func fetch(
-        _ request: URLRequest, isDiscovered: Bool, secure: Fetch, direct: Fetch
+        _ request: URLRequest, isDiscovered: Bool, send: Fetch
     ) async throws -> (Data, HTTPURLResponse) {
         switch request.url?.scheme?.lowercased() {
-        case "https": return try await secure(request)
+        case "https": return try await send(request)
         case "http": break
         default: throw URLError(.unsupportedURL)
         }
         let target = try Self.target(of: request, isDiscovered: isDiscovered)
         let limit = min(request.timeoutInterval, Self.longestCheck)
         return try await withProof(of: target, within: limit, reusing: true) { address in
-            let (data, response) = try await direct(Self.aimed(request, at: address))
+            let (data, response) = try await send(Self.aimed(request, at: address))
             if response.statusCode == 401 { self.forget(target) }
             return (data, response)
         }
@@ -109,12 +107,12 @@ final class HubProver: @unchecked Sendable {
     /// The same for a WebSocket's upgrade request. Always asks: a connection
     /// lasts for hours, so one more round trip is nothing.
     func open<Socket>(
-        _ request: URLRequest, for endpoint: HubEndpoint, direct: (URLRequest) throws -> Socket
+        _ request: URLRequest, for endpoint: HubEndpoint, dial: (URLRequest) throws -> Socket
     ) async throws -> Socket {
         let target = try Self.target(of: request, isDiscovered: endpoint.requiresProof)
         let limit = endpoint.kind == .lan ? 2 : Self.longestCheck
         return try await withProof(of: target, within: limit, reusing: false) { address in
-            try direct(Self.aimed(request, at: address))
+            try dial(Self.aimed(request, at: address))
         }
     }
 
@@ -210,6 +208,8 @@ final class HubProver: @unchecked Sendable {
     private func forget(_ target: Target) {
         lock.withLock { proven[target] = nil }
     }
+
+    var isWatchingTheNetwork: Bool { lock.withLock { monitor != nil } }
 
     private func watchNetwork() {
         let monitor = NWPathMonitor()

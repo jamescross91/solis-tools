@@ -15,8 +15,31 @@ final class RefuseRedirectsDelegate: NSObject, URLSessionTaskDelegate, @unchecke
     }
 }
 
-/// The two kinds of URLSession everything here uses: one for https and one for
-/// http, which must reach the very address that was checked.
+/// The two URLSessions everything here sends by. The request says which, so no
+/// caller can hand an http request to the one that would use a proxy.
+///
+/// A class so that the sessions can be invalidated when the last reference goes.
+final class HubSessions: Sendable {
+    private let secure = HubSession.make(HubSession.standard())
+    private let direct = HubSession.make(HubSession.direct())
+
+    deinit {
+        // A session retains its delegate until it is invalidated.
+        secure.finishTasksAndInvalidate()
+        direct.finishTasksAndInvalidate()
+    }
+
+    func session(for request: URLRequest) -> URLSession {
+        ["https", "wss"].contains(request.url?.scheme?.lowercased()) ? secure : direct
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        try await HubSession.data(for: request, in: session(for: request))
+    }
+}
+
+/// How each of the two is made: one for https and one for http, which must
+/// reach the very address that was checked.
 enum HubSession {
     static func standard() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral

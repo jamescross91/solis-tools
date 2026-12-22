@@ -49,21 +49,11 @@ extension HubHTTPTransport {
 /// Every request over http waits until the hub at that address has proved it
 /// holds the request's bearer token, and is not sent if it does not; see
 /// HubProver. It then throws a HubIdentityError.
-///
-/// A class rather than a struct so the sessions it owns can be invalidated
-/// when the last reference goes; each history client builds one.
 public final class URLSessionHTTPTransport: HubHTTPTransport {
-    private let secure = HubSession.make(HubSession.standard())
-    private let direct = HubSession.make(HubSession.direct())
+    private let sessions = HubSessions()
     private let prover = HubProver.shared
 
     public init() {}
-
-    deinit {
-        // A session retains its delegate until it is invalidated.
-        secure.finishTasksAndInvalidate()
-        direct.finishTasksAndInvalidate()
-    }
 
     public func fetch(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         try await fetch(request, isDiscovered: false)
@@ -78,11 +68,9 @@ public final class URLSessionHTTPTransport: HubHTTPTransport {
     private func fetch(
         _ request: URLRequest, isDiscovered: Bool
     ) async throws -> (Data, HTTPURLResponse) {
-        try await prover.fetch(
-            request, isDiscovered: isDiscovered,
-            secure: { [secure] in try await HubSession.data(for: $0, in: secure) },
-            direct: { [direct] in try await HubSession.data(for: $0, in: direct) }
-        )
+        try await prover.fetch(request, isDiscovered: isDiscovered) { [sessions] in
+            try await sessions.data(for: $0)
+        }
     }
 }
 
@@ -128,11 +116,9 @@ public final class HubProvingTransport: HubHTTPTransport {
     private func fetch(
         _ request: URLRequest, isDiscovered: Bool
     ) async throws -> (Data, HTTPURLResponse) {
-        try await prover.fetch(
-            request, isDiscovered: isDiscovered,
-            secure: { [wrapped] in try await wrapped.fetch($0) },
-            direct: { [wrapped] in try await wrapped.fetch($0) }
-        )
+        try await prover.fetch(request, isDiscovered: isDiscovered) { [wrapped] in
+            try await wrapped.fetch($0)
+        }
     }
 }
 

@@ -186,6 +186,22 @@ final class HubImpostorTests: XCTestCase {
         }
     }
 
+    /// Nil if it has not come after a while. Without the check on the hub it
+    /// never comes, and a test that hangs does not say so.
+    private func first<Found>(
+        from source: HubSource, _ find: (HubLinkInfo) -> Found?
+    ) async -> Found? {
+        let patience = Task {
+            try await Task.sleep(for: .seconds(20))
+            _ = await source.stop()
+        }
+        defer { patience.cancel() }
+        for await event in source.events {
+            if case let .hubLink(link) = event, let found = find(link) { return found }
+        }
+        return nil
+    }
+
     func testTheDashboardGivesAnImpostorNothingAndSaysWhy() async throws {
         let impostor = try ImpostorServer()
         let source = HubSource(
@@ -195,13 +211,9 @@ final class HubImpostorTests: XCTestCase {
             )
         )
         source.start()
-        var reason: String?
-        for await event in source.events {
+        let reason = await first(from: source) { link -> String? in
             // No address is known until the source has looked at the network.
-            if case let .hubLink(link) = event, let text = link.disconnectReason, text.contains("127.0.0.1") {
-                reason = text
-                break
-            }
+            link.disconnectReason.flatMap { $0.contains("127.0.0.1") ? $0 : nil }
         }
         _ = await source.stop()
         XCTAssertTrue(reason?.contains("is too old to prove it is yours") ?? false, reason ?? "nothing")
@@ -224,12 +236,8 @@ final class HubImpostorTests: XCTestCase {
             historyTransport: HubProvingTransport(wrapping: history)
         )
         source.start()
-        for await event in source.events {
-            if case let .hubLink(link) = event, link.isConnected {
-                XCTAssertEqual(link.endpointKind, .remote)
-                break
-            }
-        }
+        let connected = await first(from: source) { $0.isConnected ? $0 : nil }
+        XCTAssertEqual(connected?.endpointKind, .remote)
         _ = await source.stop()
         XCTAssertTrue(impostor.everythingReceived.contains("GET /v1/identity"))
         XCTAssertFalse(impostor.everythingReceived.contains(token))

@@ -205,5 +205,26 @@ final class HubTransportTests: XCTestCase {
     func testHttpUsesNoProxyAndHttpsKeepsTheSystems() {
         XCTAssertEqual(HubSession.direct().connectionProxyDictionary?.count, 0)
         XCTAssertNil(HubSession.standard().connectionProxyDictionary)
+        let sessions = HubSessions()
+        for (url, usesProxy) in [
+            ("http://10.0.0.5:8765/", false), ("ws://10.0.0.5:8765/", false), ("HTTP://10.0.0.5/", false),
+            ("https://hub.example.com/", true), ("wss://hub.example.com/", true),
+        ] {
+            let session = sessions.session(for: URLRequest(url: URL(string: url)!))
+            XCTAssertEqual(session.configuration.connectionProxyDictionary == nil, usesProxy, url)
+        }
+    }
+
+    /// The network an app is told has changed is the one its other clients
+    /// proved the hub on.
+    func testToldOfANetworkChangeTheNextRequestAsksAgain() async throws {
+        XCTAssertTrue(HubProver.shared.isWatchingTheNetwork)
+        let hub = try LocalHub(.hub(token: auth.token))
+        let history = HubHistoryClient(endpoint: endpoint(hub), auth: auth)
+        _ = try await history.samples(since: nil, resolution: .native)
+        let before = hub.requests.count - hub.beyondIdentity.count
+        await HubClient(endpoints: [], auth: auth).networkPathChanged()
+        _ = try await history.samples(since: nil, resolution: .native)
+        XCTAssertGreaterThan(hub.requests.count - hub.beyondIdentity.count, before)
     }
 }
