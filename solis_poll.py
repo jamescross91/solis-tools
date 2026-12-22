@@ -12,12 +12,14 @@ import json
 import logging
 import math
 import os
+import queue
 import re
 import select
 import shutil
 import signal
 import sqlite3
 import sys
+import threading
 import time
 import uuid
 from collections import deque
@@ -33,6 +35,7 @@ from hypervolt_client import (
     HypervoltClient,
     HypervoltCredentials,
     HypervoltError,
+    HypervoltWebSocket,
 )
 from octopus_client import (
     HUB_PLAN_INTERVAL_S,
@@ -1088,6 +1091,103 @@ class HypervoltCurrentActuator:
                 else None
             ),
         }
+
+
+class HypervoltLink:
+    """Keeps the charger's cloud connection up without waiting for the cloud.
+
+    Signing in takes several round trips, and a cloud that accepts connections
+    but does not answer held the control loop for ten seconds or more at each
+    attempt. So an attempt runs on a thread of its own, one at a time, and hands
+    over either a finished connection or the reason there is none. Everything
+    else, commands included, stays on the loop, where nothing waits. Until a
+    connection is handed over the charger's state reads as not connected, and so
+    as not charging.
+    """
+
+    def __init__(self, client: HypervoltClient, actuator: HypervoltCurrentActuator):
+        self.client = client
+        self.actuator = actuator
+        self.connecting = False
+        self.failures = 0
+        self.not_before = -math.inf
+        self.last_reason: str | None = None
+        self.outcome: queue.SimpleQueue[HypervoltWebSocket | HypervoltError] = queue.SimpleQueue()
+        self.lock = threading.Lock()
+        self.closed = False
+
+    def poll(self, now: float) -> None:
+        """Do whatever is due. Call it once per cycle; it returns at once."""
+        if self.connecting:
+            try:
+                outcome = self.outcome.get_nowait()
+            except queue.Empty:
+                return
+            self.connecting = False
+            if isinstance(outcome, HypervoltError):
+                if self.last_reason is None and self.failures == 0:
+                    warn(f"cannot connect to the Hypervolt charger yet, retrying: {outcome}")
+                self._failed(f"reconnect failed: {outcome}", now)
+                return
+            self.client.use_connection(outcome)
+        if self.client.state.connected:
+            try:
+                self.client.poll()
+            except HypervoltError as exc:
+                self.last_reason = str(exc)
+                self.actuator.note_connection_error(self.last_reason)
+                if not self.client.heard:
+                    # Closed again before it said anything. Signing in at once
+                    # would do the same on every cycle.
+                    self._failed(None, now)
+                    return
+            else:
+                if self.client.heard:
+                    self.failures = 0
+                    self.last_reason = None
+                self.actuator.note_connection_error(None)
+                return
+        if now >= self.not_before:
+            self.connecting = True
+            self._run(self._attempt)
+
+    def _failed(self, reason: str | None, now: float) -> None:
+        self.not_before = now + _next_backoff_delay_s(self.failures)
+        self.failures += 1
+        if reason is not None:
+            if self.last_reason is not None:
+                reason = f"{self.last_reason}; {reason}"
+            self.actuator.note_connection_error(reason)
+
+    @staticmethod
+    def _run(attempt: Callable[[], None]) -> None:
+        threading.Thread(target=attempt, name="hypervolt-connect", daemon=True).start()
+
+    def _attempt(self) -> None:
+        outcome: HypervoltWebSocket | HypervoltError
+        try:
+            outcome = self.client.open_connection()
+        except HypervoltError as exc:
+            outcome = exc
+        except Exception as exc:
+            # Nothing else would ever clear `connecting`.
+            outcome = HypervoltError(f"unexpected {type(exc).__name__}: {exc}")
+        with self.lock:
+            if not self.closed:
+                self.outcome.put(outcome)
+                return
+        if not isinstance(outcome, HypervoltError):
+            outcome.close()
+
+    def close(self) -> None:
+        """Close the connection. An attempt still running closes its own."""
+        with self.lock:
+            self.closed = True
+        self.client.close()
+        with contextlib.suppress(queue.Empty):
+            outcome = self.outcome.get_nowait()
+            if not isinstance(outcome, HypervoltError):
+                outcome.close()
 
 
 def control_event(
@@ -3746,11 +3846,8 @@ def main() -> int:
     reconnect_attempt = 0
     reconnect_not_before = 0.0
     redial = False
-    hypervolt_client: HypervoltClient | None = None
+    hypervolt_link: HypervoltLink | None = None
     hypervolt_actuator: HypervoltCurrentActuator | None = None
-    hypervolt_reconnect_attempt = 0
-    hypervolt_reconnect_not_before = 0.0
-    hypervolt_credentials_path: Path | None = None
     octopus_monitor: OctopusScheduleMonitor | None = None
     attention = AttentionChannel(sys.stdin if args.stream_json else None)
 
@@ -3803,6 +3900,17 @@ def main() -> int:
                 except HypervoltError as exc:
                     warn(f"Hypervolt disabled for this run: {exc}")
                 else:
+
+                    def save_hypervolt_credentials(credentials: HypervoltCredentials) -> None:
+                        try:
+                            credentials.save(hypervolt_credentials_path)
+                        except OSError as exc:
+                            warn(
+                                f"cannot save the new Hypervolt token: {exc}. Until that works, "
+                                "a restart may need hypervolt-login again"
+                            )
+                            raise
+
                     hypervolt_client = HypervoltClient(
                         hypervolt_credentials,
                         timeout=args.hypervolt_timeout,
@@ -3811,6 +3919,7 @@ def main() -> int:
                         api_host=args.hypervolt_api_host,
                         api_port=args.hypervolt_api_port,
                         use_tls=not args.hypervolt_insecure,
+                        on_credentials_changed=save_hypervolt_credentials,
                     )
                     hypervolt_actuator = HypervoltCurrentActuator(
                         hypervolt_client,
@@ -3818,14 +3927,7 @@ def main() -> int:
                         configuration.ev_maximum_current_a,
                         args.minimum_write_interval,
                     )
-                    try:
-                        hypervolt_client.connect()
-                        hypervolt_credentials.save(hypervolt_credentials_path)
-                    except HypervoltError as exc:
-                        warn(f"cannot connect to the Hypervolt charger yet, retrying: {exc}")
-                        hypervolt_actuator.note_connection_error(str(exc))
-                        hypervolt_reconnect_attempt = 1
-                        hypervolt_reconnect_not_before = time.monotonic() + _next_backoff_delay_s(0)
+                    hypervolt_link = HypervoltLink(hypervolt_client, hypervolt_actuator)
             if args.octopus_enable and args.octopus_plan_file is not None:
                 # The hub reads Octopus and writes the plan; nothing here
                 # talks to Octopus or needs its key.
@@ -3896,26 +3998,8 @@ def main() -> int:
         while True:
             poll_started = time.perf_counter()
             now_monotonic = time.monotonic()
-            if hypervolt_client is not None and now_monotonic >= hypervolt_reconnect_not_before:
-                try:
-                    hypervolt_client.poll()
-                    if hypervolt_actuator is not None:
-                        hypervolt_actuator.note_connection_error(None)
-                except HypervoltError as exc:
-                    hypervolt_error = str(exc)
-                    try:
-                        hypervolt_client.connect()
-                        if hypervolt_credentials_path is not None:
-                            hypervolt_client.credentials.save(hypervolt_credentials_path)
-                        hypervolt_reconnect_attempt = 0
-                        hypervolt_reconnect_not_before = 0.0
-                    except HypervoltError as reconnect_error:
-                        delay = _next_backoff_delay_s(hypervolt_reconnect_attempt)
-                        hypervolt_reconnect_attempt += 1
-                        hypervolt_reconnect_not_before = time.monotonic() + delay
-                        hypervolt_error = f"{hypervolt_error}; reconnect failed: {reconnect_error}"
-                    if hypervolt_actuator is not None:
-                        hypervolt_actuator.note_connection_error(hypervolt_error)
+            if hypervolt_link is not None:
+                hypervolt_link.poll(now_monotonic)
             if now_monotonic < reconnect_not_before:
                 # PyModbus dials the host again inside every read, so polling
                 # through the backoff made a connect attempt every interval and
@@ -4047,8 +4131,6 @@ def main() -> int:
         fail(str(exc), 1)
     except (RecordingError, ValueError, RuntimeError) as exc:
         fail(str(exc), 1)
-    except HypervoltError as exc:
-        fail(f"cannot connect to the Hypervolt charger: {exc}", 1)
     except OctopusError as exc:
         fail(f"cannot read the Octopus charge schedule: {exc}", 1)
     except (ConnectionError, OSError, client.modbus_exception) as exc:
@@ -4063,8 +4145,8 @@ def main() -> int:
                     print(f"voltage control shutdown: {message}", file=sys.stderr)
         finally:
             client.close()
-            if hypervolt_client is not None:
-                hypervolt_client.close()
+            if hypervolt_link is not None:
+                hypervolt_link.close()
             if octopus_monitor is not None:
                 octopus_monitor.stop()
             if recorder:

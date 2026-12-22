@@ -496,9 +496,17 @@ class HypervoltPriorityTests(unittest.TestCase):
         bank[43488] = 140  # 14.0 kW import ceiling
         return bank
 
-    def _run(self, priority: str, inverter, hypervolt, directory: str) -> list[dict]:
+    def _run(
+        self, priority: str, inverter, hypervolt, directory: str, *, saved: bool = True
+    ) -> list[dict]:
         credentials_path = Path(directory) / "hypervolt.json"
-        HypervoltCredentials(refresh_token=hypervolt.refresh_token).save(credentials_path)
+        credentials = HypervoltCredentials(refresh_token=hypervolt.refresh_token)
+        if saved:
+            credentials.save(credentials_path)
+        else:  # The directory cannot be written with save().
+            credentials_path.write_text(
+                json.dumps({"refresh_token": credentials.refresh_token}), encoding="utf-8"
+            )
         return stream_samples(
             "--host",
             "127.0.0.1",
@@ -737,6 +745,46 @@ class HypervoltPriorityTests(unittest.TestCase):
 
         self.assertTrue(hypervolt_applied, "expected the EV current to be raised")
         self.assertGreater(hypervolt_applied[0]["max_current"], 9000)
+
+    def test_a_cloud_that_accepts_and_never_answers_does_not_slow_the_samples(self):
+        """Each sign-in used to hold readings and limit writes for its whole
+        ten second timeout, and again at every retry."""
+        import socket
+        import tempfile
+
+        class Silent:
+            refresh_token = "unused"
+
+            def __init__(self) -> None:
+                self.socket = socket.create_server(("127.0.0.1", 0))
+                self.port = self.socket.getsockname()[1]
+
+        silent = Silent()
+        self.addCleanup(silent.socket.close)
+        with tempfile.TemporaryDirectory() as directory, FakeInverter(self._bank()) as inverter:
+            started = time.monotonic()
+            samples = self._run("battery", inverter, silent, directory)
+            elapsed = time.monotonic() - started
+            writes = list(inverter.writes)
+
+        self.assertGreaterEqual(len(samples), 5)
+        # Stopping does not wait for the attempt either.
+        self.assertLess(elapsed, 9)
+        self.assertEqual(writes[0], (43488, 130))
+        self.assertEqual(writes[-1], (43488, 140))
+        self.assertFalse(samples[-1]["voltage_control"]["hypervolt_actuator"]["connected"])
+
+    def test_a_token_that_cannot_be_saved_is_a_warning(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "hypervolt.json.tmp").mkdir()
+            with FakeInverter(self._bank()) as inverter, FakeHypervoltCloud() as hypervolt:
+                hypervolt.set_charging(True, true_milli_amps=16000)
+                samples = self._run("battery", inverter, hypervolt, directory, saved=False)
+
+        self.assertGreaterEqual(len(samples), 5)
+        self.assertTrue(samples[-1]["voltage_control"]["hypervolt_actuator"]["connected"])
 
     def test_the_stream_carries_the_live_charging_rate(self):
         import tempfile

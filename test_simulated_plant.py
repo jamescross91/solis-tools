@@ -25,6 +25,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import io
+import itertools
 import json
 import math
 import os
@@ -43,12 +44,15 @@ from unittest.mock import patch
 from pymodbus.exceptions import ConnectionException, ModbusException, ModbusIOException
 
 import solis_poll
+from hypervolt_client import HypervoltCredentials, HypervoltProtocolError, HypervoltState
 
 IMPORT, EXPORT = 43488, 43074
 HOUSEHOLD_IMPORT, HOUSEHOLD_EXPORT = 140, 80
 CONFIGURED_IMPORT, CONFIGURED_EXPORT = 160, 90
 FLOOR = {IMPORT: 10, EXPORT: 0}
 MINIMUM_V, MAXIMUM_V = 215.0, 258.0
+# Every write is flushed to disk twice, which a real one makes the slowest part.
+MEMORY = "/dev/shm" if os.access("/dev/shm", os.W_OK) else None
 # The controller holds one lock per inverter; two test runs must not share it.
 HOST = f"plant-{os.getpid()}.invalid"
 
@@ -100,6 +104,7 @@ class Scenario:
     pv_kw: Any = lambda t: 0.0
     house_kw: Any = lambda t: 0.5
     charge_kw: Any = lambda t: 0.0
+    battery_empty: bool = False
     reply_s: float = 0.05
     lag_s: float = 1.5
     drop: Any = lambda t: False
@@ -109,6 +114,11 @@ class Scenario:
     hangs_up: Any = lambda t: False
     # What the meter reports instead of the voltage, when not None.
     meter_v: Any = lambda t: None
+    # What a car plugged into a Hypervolt charger would draw, in amps.
+    car_a: Any = lambda t: 0.0
+    # Hypervolt's cloud: "up", "hangs" (accepts, never answers), "refuses" or
+    # "closes" (straight after the login).
+    cloud: Any = lambda t: "up"
     # (time, register, raw) set in the Solis app.
     household: list[tuple[float, int, int]] = field(default_factory=list)
     clock_steps: list[tuple[float, float]] = field(default_factory=list)
@@ -126,6 +136,13 @@ class Plant:
         self.applied: list[tuple[float, int, int]] = []
         self.battery_kw = 0.0
         self.sent_kw = 0.0
+        self.car_limit_a = 32.0
+        self.car_now_a = 0.0
+        # (when, amps) asked of the charger, and when each sign-in began.
+        self.car_commands: list[tuple[float, float]] = []
+        self.sign_ins: list[float] = []
+        # Sign-ins under way: (when it ends, what runs then).
+        self.signing_in: list[tuple[float, Any]] = []
         self.updated_at = 0.0
         self.writes: list[Write] = []
         self.believed: dict[int, int | None] = {IMPORT: None, EXPORT: None}
@@ -164,14 +181,18 @@ class Plant:
         s, t = self.scenario, self.clock.now
         while s.clock_steps and t >= s.clock_steps[0][0]:
             self.clock.wall_offset += s.clock_steps.pop(0)[1]
-        house, pv, wanted = s.house_kw(t), s.pv_kw(t), s.charge_kw(t)
+        follow = 1 - math.exp(-(t - self.updated_at) / s.lag_s)
+        self.car_now_a += (min(s.car_a(t), self.car_limit_a) - self.car_now_a) * follow
+        house = s.house_kw(t) + self.car_now_a * 0.23
+        pv, wanted = s.pv_kw(t), s.charge_kw(t)
         ceiling = self.registers[IMPORT] / 10
         # The battery takes what is left under the import limit, and gives power
         # back to hold the site under it when the house alone is above it.
         target = min(wanted, ceiling - house + pv)
+        if s.battery_empty:
+            target = max(0.0, target)
         if target > 0 and (wanted == 0 or target < 0.6):
             target = 0.0  # Nothing wanted, or too little left to charge with.
-        follow = 1 - math.exp(-(t - self.updated_at) / s.lag_s)
         self.updated_at = t
         self.battery_kw += (target - self.battery_kw) * follow
         surplus = pv - house - self.battery_kw
@@ -192,6 +213,8 @@ class Plant:
         if self.killed or self.clock.now >= self.kill_at:
             self.kill()
         t, s = self.clock.now, self.scenario
+        while self.signing_in and self.signing_in[0][0] <= t:
+            self.signing_in.pop(0)[1]()
         if s.link_down(t):
             self.faults.append(t)
             self.clock.now += 5
@@ -321,6 +344,55 @@ def modbus_client(plant: Plant) -> type:
     return Client
 
 
+def charger_client(plant: Plant) -> type:
+    """Stands in for HypervoltClient, on the plant's clock."""
+
+    class Client:
+        def __init__(self, credentials: Any, **_: Any):
+            self.credentials = credentials
+            self.state = HypervoltState()
+            self.heard = False
+
+        def open_connection(self) -> Any:
+            plant.sign_ins.append(plant.clock.now)
+            kind = str(plant.scenario.cloud(plant.clock.now))
+            if kind in ("hangs", "refuses"):
+                raise HypervoltProtocolError(f"the cloud {kind}")
+            return types.SimpleNamespace(close=lambda: None)
+
+        def use_connection(self, _connection: Any) -> None:
+            self.state.connected = True
+            self.heard = False
+
+        def connect(self) -> None:
+            # Only the old code calls this, on the control loop.
+            plant.clock.now += sign_in_s(plant)
+            self.use_connection(self.open_connection())
+
+        def close(self) -> None:
+            self.state.connected = False
+
+        def poll(self) -> None:
+            if not self.state.connected or plant.scenario.cloud(plant.clock.now) != "up":
+                self.close()
+                raise HypervoltProtocolError("closed by the cloud")
+            self.heard = True
+            self.state.charging = plant.scenario.car_a(plant.clock.now) > 0
+            self.state.max_current_ma = round(plant.car_limit_a * 1000)
+            self.state.true_milli_amps = round(plant.car_now_a * 1000)
+            self.state.updated_monotonic = plant.clock.monotonic()
+
+        def set_max_current_ma(self, milliamps: int) -> None:
+            plant.car_commands.append((plant.clock.now, milliamps / 1000))
+            plant.car_limit_a = milliamps / 1000
+
+    return Client
+
+
+def sign_in_s(plant: Plant) -> float:
+    return 10.0 if plant.scenario.cloud(plant.clock.now) == "hangs" else 0.4
+
+
 @dataclass
 class Result:
     code: Any
@@ -374,6 +446,11 @@ def run_once(plant: Plant, directory: Path, seconds: float, arguments: tuple[str
         "--voltage-history-db", str(directory / "history.sqlite3"), *arguments,
     ]
     # fmt: on
+    if "--hypervolt-enable" in arguments:
+        credentials = directory / "hypervolt.json"
+        HypervoltCredentials("simulated", "simulated").save(credentials)
+        argv += ["--hypervolt-credentials", str(credentials)]
+    plant.signing_in.clear()
     kept: list[bytes | None] = []
     plant.on_kill = lambda: kept.append(journal.read_bytes() if journal.exists() else None)
     samples: list[dict[str, Any]] = []
@@ -403,7 +480,17 @@ def run_once(plant: Plant, directory: Path, seconds: float, arguments: tuple[str
         "load_modbus_client": lambda: (modbus_client(plant), ModbusException),
         "print_stream_json": collect,
         "VoltageControlRuntime": Runtime,
+        "HypervoltClient": charger_client(plant),
     }
+    if hasattr(solis_poll, "HypervoltLink"):
+
+        class Link(solis_poll.HypervoltLink):
+            @staticmethod
+            def _run(attempt: Any) -> None:
+                # The thread, on the plant's clock.
+                plant.signing_in.append((plant.clock.now + sign_in_s(plant), attempt))
+
+        patched["HypervoltLink"] = Link
     saved = {name: getattr(solis_poll, name) for name in patched}
     saved_argv, saved_stdin = sys.argv, sys.stdin
     stderr = io.StringIO()
@@ -459,6 +546,11 @@ def check_ceilings(test: unittest.TestCase, plant: Plant) -> None:
             if register == write.register and at <= write.at:
                 limit = raw
         test.assertLessEqual(write.value, limit, f"above the household or configured limit {write}")
+
+
+def check_car(test: unittest.TestCase, plant: Plant) -> None:
+    for command in plant.car_commands:
+        test.assertTrue(6 <= command[1] <= 32, f"the charger was asked for {command}")
 
 
 def check_emergencies(test: unittest.TestCase, plant: Plant, ends: list[float]) -> None:
@@ -531,7 +623,17 @@ def run_seed(test: unittest.TestCase, seed: int, directory: Path) -> int:
         scenario.household.sort()
     clock = VirtualTime()
     plant = Plant(scenario, clock)
-    arguments = ("--interval", str(rng.choice([0.5, 1, 3])))
+    arguments: tuple[str, ...] = ("--interval", str(rng.choice([0.5, 1, 3])))
+    # Its own dice, so that a seed means the same house with or without a car.
+    car = random.Random(f"car {seed}")
+    if car.random() < 0.5:
+        amps, leaves = car.uniform(8, 32), car.uniform(200, 1_400)
+        scenario.car_a = lambda t: amps if 60 < t < leaves else 0.0
+        fails, lasts = car.uniform(0, 1_200), car.uniform(20, 600)
+        kind = car.choice(["hangs", "refuses", "closes"])
+        scenario.cloud = lambda t: kind if fails < t < fails + lasts else "up"
+        priority = car.choice(["battery", "ev", "balanced"])
+        arguments += ("--hypervolt-enable", "--ev-priority", priority)
     ends: list[float] = []
     lives = rng.choice([0, 0, 1, 2, 3])
     for _ in range(lives):
@@ -567,6 +669,7 @@ def run_seed(test: unittest.TestCase, seed: int, directory: Path) -> int:
         test.assertEqual(plant.connections, lives + 1, "a session was dropped without a fault")
     check_writes(test, plant)
     check_ceilings(test, plant)
+    check_car(test, plant)
     check_emergencies(test, plant, ends)
     return len(plant.writes)
 
@@ -577,7 +680,7 @@ class SimulatedPlantTests(unittest.TestCase):
     def test_the_promises_hold_over_random_houses(self):
         writes = 0
         for seed in self.SEEDS:
-            with self.subTest(seed=seed), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(seed=seed), tempfile.TemporaryDirectory(dir=MEMORY) as directory:
                 writes += run_seed(self, seed, Path(directory))
         # The model must actually exercise control, not idle through it.
         self.assertGreater(writes, 20 * len(self.SEEDS))
@@ -587,7 +690,7 @@ class HouseTestCase(unittest.TestCase):
     """One fault each, over the same simulated house."""
 
     def setUp(self) -> None:
-        directory = tempfile.TemporaryDirectory()
+        directory = tempfile.TemporaryDirectory(dir=MEMORY)
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
         self.clock = VirtualTime()
@@ -954,6 +1057,55 @@ class OptionalPartsTests(HouseTestCase):
                 result = self.run_for(plant, 60, "--no-dynamic-import-control")
                 self.assert_controlled(plant, result)
                 self.assertEqual({w.register for w in plant.writes}, {EXPORT})
+
+    CAR = ("--hypervolt-enable", "--ev-priority", "battery")
+
+    def test_a_cloud_that_never_answers_does_not_hold_up_a_cut(self):
+        plant = self.low_supply(until=150, cloud=lambda t: "hangs")
+        plant.scenario.charge_kw = lambda t: 10.0 if 31 < t < 150 else 0.0
+        result = self.run_for(plant, 300, *self.CAR)
+        self.assert_controlled(plant, result)
+        gaps = [b["at"] - a["at"] for a, b in itertools.pairwise(result.samples)]
+        self.assertLess(max(gaps), 1.5)
+        check_emergencies(self, plant, [])
+        # One attempt at a time, further and further apart.
+        waits = [b - a for a, b in itertools.pairwise(plant.sign_ins)]
+        self.assertGreater(min(waits), 10)
+        self.assertGreater(waits[-1], 60)
+        self.assertEqual(result.stderr.count("cannot connect to the Hypervolt charger"), 1)
+
+    def test_a_cloud_that_closes_after_the_login_is_not_signed_in_to_on_every_cycle(self):
+        plant = self.house(cloud=lambda t: "closes" if t < 120 else "up", car_a=lambda t: 16.0)
+        result = self.run_for(plant, 300, *self.CAR)
+        self.assertEqual(result.code, 130, result.stderr)
+        self.assertLess(len(plant.sign_ins), 12)
+        self.assertGreater(len(plant.sign_ins), 5)
+
+    def test_a_single_drop_signs_in_again_at_once(self):
+        plant = self.house(cloud=lambda t: "closes" if 100 < t < 100.6 else "up")
+        self.run_for(plant, 130, *self.CAR)
+        self.assertEqual(len(plant.sign_ins), 2)
+
+    def test_stopping_does_not_wait_for_a_sign_in(self):
+        plant = self.low_supply(until=10_000, cloud=lambda t: "hangs")
+        result = self.run_for(plant, 5, *self.CAR)
+        self.assertEqual(plant.registers, plant.limits)
+        self.assertLess(result.ended_at, 7)
+
+    def test_a_car_is_cut_through_an_emergency_the_ceiling_cannot_answer(self):
+        plant = self.house(
+            base_v=lambda t: 221.0,
+            car_a=lambda t: 32.0 if t > 5 else 0.0,
+            volts_per_kw=1.0,
+            battery_empty=True,
+        )
+        plant.registers[IMPORT] = plant.limits[IMPORT] = FLOOR[IMPORT]
+        self.run_for(plant, 120, *self.CAR)
+        cuts = [amps for at, amps in plant.car_commands if at < 100]
+        self.assertTrue(cuts, "the car kept its current")
+        _, volts = plant.advance()
+        self.assertGreater(volts, MINIMUM_V)
+        check_car(self, plant)
 
     def test_a_logger_that_hangs_up_is_not_dialled_on_every_cycle(self):
         plant = self.house(hangs_up=lambda t: 10 < t < 130)

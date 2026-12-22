@@ -451,6 +451,8 @@ Hypervolt" form that obtains one for you; from the CLI, obtain one once with:
 hypervolt-login --credentials ~/.local/state/solis-tools/hypervolt.json
 ```
 
+The connection is made in the background, so the first samples show the charger
+as disconnected and a cloud that does not answer cannot delay the readings.
 A lost or stale Hypervolt cloud connection is read as "the car is not
 charging", never guessed as charging: it cannot silently disable the tighter
 voltage protection charging is supposed to get, and a failed command to the

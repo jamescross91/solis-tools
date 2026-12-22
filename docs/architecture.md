@@ -66,8 +66,9 @@ A Hypervolt charger has no local protocol, so it is not part of the Modbus
 transaction above. `hypervolt_client.py` is a separate, independent transport
 speaking Hypervolt's cloud API — Keycloak OAuth2 plus a hand-rolled WebSocket
 client, described in full in `docs/hypervolt-integration.md`. `solis_poll.py`
-polls it every loop iteration alongside, not instead of, the Modbus poll, with
-its own reconnect/backoff state.
+polls it every loop iteration alongside, not instead of, the Modbus poll, through
+`HypervoltLink`, which signs in on a background thread with its own backoff so
+that the loop never waits for the cloud.
 
 `voltage_control.py` stays transport-independent: it gained EV configuration
 fields, a `_voltage_bounds()` resolver that tightens the operating band while
