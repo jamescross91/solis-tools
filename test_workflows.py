@@ -126,8 +126,26 @@ class ChangeDetectionTests(unittest.TestCase):
             },
         )
 
+    def test_swift_codeql_runs_only_when_swift_or_its_workflow_changed(self):
+        self.assert_detects(
+            "codeql.yml",
+            "Detect Swift changes",
+            "swift",
+            {
+                "Package.swift": True,
+                "SolisHubKit/Tests/SolisHubKitTests/Fixtures.swift": True,
+                "SolisMenuBar/Package.resolved": True,
+                ".github/workflows/codeql.yml": True,
+                ".github/workflows/ci.yml": False,
+                "solis_poll.py": False,
+            },
+        )
+
     def test_a_base_commit_that_is_not_there_runs_the_job(self):
-        for workflow, step in (("ci.yml", "Detect packaged changes"),):
+        for workflow, step in (
+            ("ci.yml", "Detect packaged changes"),
+            ("codeql.yml", "Detect Swift changes"),
+        ):
             self.output.write_text("")
             result = bash(
                 script(workflow, step),
