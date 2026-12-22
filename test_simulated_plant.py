@@ -1064,6 +1064,13 @@ class OptionalPartsTests(HouseTestCase):
         self.assertTrue(damaged.read_bytes().startswith(b"not a database"))
         self.assertGreater(self.minutes(), 3)
 
+    def test_a_garbled_credentials_file_does_not_stop_control(self):
+        plant = self.low_supply()
+        with patch.object(HypervoltCredentials, "save", lambda _, path: path.write_bytes(b"\xff")):
+            result = self.run_for(plant, 200, *self.CAR)
+        self.assert_controlled(plant, result)
+        self.assertIn("Hypervolt disabled for this run", result.stderr)
+
     def test_a_history_that_cannot_be_opened_is_a_warning(self):
         self.history().mkdir()
         plant = self.low_supply()

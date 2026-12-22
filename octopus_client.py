@@ -112,11 +112,11 @@ class OctopusCredentials:
             raise OctopusAuthError(
                 f"no Octopus credentials at {path}; run octopus-login first"
             ) from None
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise OctopusAuthError(f"Octopus credentials file is unreadable: {exc}") from exc
         try:
             value = json.loads(raw)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             raise OctopusAuthError(f"Octopus credentials file at {path} is corrupt: {exc}") from exc
         if not isinstance(value, dict) or not value.get("api_key"):
             raise OctopusAuthError(f"Octopus credentials file at {path} has no api_key")

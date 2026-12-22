@@ -1217,7 +1217,11 @@ class HypervoltLink:
                 return
         if now >= self.not_before:
             self.connecting = True
-            self._run(self._attempt)
+            try:
+                self._run(self._attempt)
+            except RuntimeError as exc:  # The system has no thread to give.
+                self.connecting = False
+                self._failed(f"reconnect failed: {exc}", now)
 
     def _failed(self, reason: str | None, now: float) -> None:
         self.not_before = now + _next_backoff_delay_s(self.failures)

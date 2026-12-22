@@ -15,6 +15,7 @@ from unittest.mock import patch
 from hypervolt_client import HypervoltState
 from solis_poll import (
     HypervoltCurrentActuator,
+    HypervoltLink,
     ImportLimitActuator,
     Reading,
     VoltageControlRuntime,
@@ -923,6 +924,17 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
             run(True)
             self.assertEqual(client.export_raw, 50)
             self.assertEqual(run(False), [])
+
+    def test_no_thread_for_a_sign_in_is_not_the_end_of_the_monitor(self):
+        client: Any = SimpleNamespace(state=HypervoltState())
+        actuator = HypervoltCurrentActuator(client, 6, 32, 5)
+        link = HypervoltLink(client, actuator)
+        with patch("threading.Thread.start", side_effect=RuntimeError("can't start")):
+            link.poll(0)
+            link.poll(0.5)
+        self.assertFalse(link.connecting)
+        self.assertIn("can't start", actuator.last_error or "")
+        self.assertGreaterEqual(link.not_before, 1)
 
     def test_expired_voltage_during_capture_prevents_recovery_write(self):
         # Start-up only reads; the restore waits for a voltage it can judge.

@@ -52,6 +52,15 @@ class CredentialsTests(unittest.TestCase):
             loaded = OctopusCredentials.load(path)
         self.assertEqual(loaded, OctopusCredentials(FAKE_API_KEY, "A-1234ABCD", ["device-1"]))
 
+    def test_a_garbled_file_is_an_auth_error(self):
+        """Anything else reaches the monitor's loop, which then exits."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "octopus.json"
+            for content in (b"\xff\xfe", b"[" * 200_000):
+                path.write_bytes(content)
+                with self.subTest(content[:2]), self.assertRaises(OctopusAuthError):
+                    OctopusCredentials.load(path)
+
     def test_a_file_from_before_the_device_list_is_read(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "octopus.json"

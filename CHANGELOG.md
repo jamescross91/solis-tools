@@ -60,6 +60,8 @@ versioning](https://semver.org/spec/v2.0.0.html).
   It only feeds charts, but any error in it ended the readings and the voltage
   protection, and a damaged file did so again at every start. It is now a
   warning; a damaged file is renamed and a new one started.
+- A credentials file for Hypervolt or Octopus that is not text turns that feature off
+  for the run, like any other damaged one, instead of stopping the monitor.
 - Hypervolt's cloud can no longer hold up or stop the monitor. Signing in ran on
   the control loop, so a cloud that did not answer stopped readings and limit
   changes for ten seconds or more at every attempt. It now runs in the

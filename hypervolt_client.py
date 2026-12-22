@@ -96,11 +96,11 @@ class HypervoltCredentials:
             raise HypervoltAuthError(
                 f"no Hypervolt credentials at {path}; run hypervolt-login first"
             ) from None
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise HypervoltAuthError(f"Hypervolt credentials file is unreadable: {exc}") from exc
         try:
             value = json.loads(raw)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             raise HypervoltAuthError(
                 f"Hypervolt credentials file at {path} is corrupt: {exc}"
             ) from exc
