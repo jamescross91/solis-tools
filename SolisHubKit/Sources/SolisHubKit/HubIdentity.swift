@@ -19,8 +19,8 @@ public enum HubIdentityError: Error, LocalizedError, Sendable, Equatable {
         switch self {
         case let .notProven(host):
             "\(host) did not prove it is your hub, so the token was not sent. Away from home this is "
-                + "expected. At home, enter the hub's own address, or its https address if it is "
-                + "behind a proxy."
+                + "expected. At home, enter the hub's own address, or its https address if it is in a "
+                + "container or behind a proxy."
         case let .wrongAddress(host):
             "\(host) passed the check on to a hub at another address, so the token was not sent. If "
                 + "your hub runs in a container or behind port forwarding, use its https address. "
