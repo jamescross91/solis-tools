@@ -147,6 +147,48 @@ class ClientLifecycleTests(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_a_quiet_link_stays_distinguishable_from_a_dead_one(self):
+        """Values can stop arriving while the car is idle, so the time of the
+        last update alone read the same for a healthy link and a lost one."""
+        with FakeHypervoltCloud() as fake:
+            client = make_client(fake)
+            client.keepalive_ping_s = 0.05
+            client.silent_limit_s = 60.0
+            self.assertIsNone(client.state.last_frame_monotonic)
+
+            def run(seconds: float) -> None:
+                deadline = time.monotonic() + seconds
+                while time.monotonic() < deadline:
+                    client.poll()
+                    time.sleep(0.01)
+
+            client.connect()
+            try:
+                # Connected, but nothing has been read from the link yet.
+                self.assertIsNone(client.state.last_frame_monotonic)
+                run(0.3)
+                updated = client.state.updated_monotonic
+                run(0.5)
+                # Only pongs arrived: no new values, but proof of a live link.
+                self.assertEqual(client.state.updated_monotonic, updated)
+                self.assertGreater(client.state.last_frame_monotonic, updated + 0.3)
+
+                fake.silent = True
+                run(0.2)  # whatever was already on its way
+                last_frame = client.state.last_frame_monotonic
+                run(0.3)
+                self.assertEqual(client.state.last_frame_monotonic, last_frame)
+                self.assertTrue(client.state.connected)
+
+                # A new socket that delivers nothing is not evidence of life.
+                client.close()
+                client.connect()
+                run(0.2)
+                self.assertTrue(client.state.connected)
+                self.assertEqual(client.state.last_frame_monotonic, last_frame)
+            finally:
+                client.close()
+
     def test_an_unreachable_api_is_a_hypervolt_error_not_a_bare_socket_error(self):
         from hypervolt_client import HypervoltProtocolError
 

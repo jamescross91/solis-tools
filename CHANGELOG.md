@@ -7,10 +7,23 @@ versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `hypervolt_actuator.last_frame_age_s` in the stream says how long ago the
+  link to the charger last delivered anything, keepalive replies included.
+  Readings may stop while the car is idle, which made `telemetry_age_s` look
+  the same for an idle charger and a lost one.
 - `ev-priority battery|ev|balanced` on stdin changes `--ev-priority` on the
   running poller, and `voltage_control.live_settings` says it can. A Wattlark
   hub used to restart the poller for this, and the data logger then refused
   new connections for minutes, so a change took about five minutes to land.
+
+### Changed
+
+- Temperature, inverter state and faults come out of the block every poll
+  already reads, where they used to cost a request of their own every
+  `--slow-interval`. Daily PV energy, the one value outside that block, is read
+  at most once a minute. On a slow data logger a request takes seconds, so the
+  polls that carried one reached the voltage controller late. No read is wider
+  than before, and a logger that refuses the block is polled as it was.
 
 ### Fixed
 

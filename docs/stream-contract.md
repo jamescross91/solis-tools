@@ -129,11 +129,23 @@ reported elsewhere in the envelope. `measured_current_a` is what the car is
 actually drawing, from the charger's session telemetry, and
 `charging_power_kw` is that current at the last meter voltage;
 `session_energy_kwh` is the current session's energy and `telemetry_age_s` the
-seconds since Hypervolt last reported. The four are null until the charger
+seconds since Hypervolt last reported a value. The four are null until the charger
 reports them, and consumers should use `ev_charging`, which fails closed on
 stale telemetry, to decide whether the car is charging. `session_error` is
 always null: Hypervolt retired the session socket it reported on, and session
 telemetry now arrives on the sync socket.
+
+`last_frame_age_s` is the seconds since the link to the charger last delivered
+anything at all, keepalive replies included, and null when nothing ever has;
+it is absent from a poller older than the field. Reported values may stop while
+the car is idle, so a large `telemetry_age_s` alone does not mean a fault:
+with `connected` true and a recent frame the charger is quiet, not lost. On a
+quiet link the only frames are replies to a ping sent every 30 seconds and read
+at the next poll, so this climbs past 30 seconds between them and a consumer
+must allow for that; the poller itself gives up on the link after 90. It
+restarts from an arriving frame, not from a reconnect, so `connected` can be
+true with an old value just after one. It says nothing about whether the car is
+charging: `ev_charging` still decides that.
 
 `octopus_schedule` contains `charge_window_active`, `active_window`,
 `next_window`, `planned_windows`, `lead_time_s`, `fetched_at` and
@@ -174,7 +186,8 @@ flags passed by the app are recognised.
 
 **Cadence.** One object per poll, emitted whether or not the poll succeeded — a
 failed poll re-emits the last good reading with `error` set. Fields sourced from
-the slow poll only change every `--slow-interval`. The top-level `cadence`
+the slow poll only change every `--slow-interval`, and `pv_today_kwh` at most
+once a minute. The top-level `cadence`
 object reports the interval the poller will wait before its next sample and
 whether it is idling.
 

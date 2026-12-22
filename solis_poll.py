@@ -82,6 +82,10 @@ EV_PINNED_MARGIN_W = 300
 # whole run, so the ceiling could never rise above the baseline again.
 CONSERVATIVE_HOLD_S = 120.0
 STARTUP_ATTEMPTS = 5
+# PV energy today costs a round trip of its own and moves in 0.1 kWh steps, one
+# a minute at 6 kW, so asking with every slow poll delayed the voltage reading
+# for a number that had rarely changed.
+PV_TODAY_INTERVAL_S = 60.0
 SPARK_LEVELS = "▁▂▃▄▅▆▇█"
 # Inclusive raw zero-based address ranges, ordered and non-overlapping.
 RegisterSpans = tuple[tuple[int, int], ...]
@@ -658,6 +662,12 @@ class SolisClient:
     # _input_registers as one block from its first to its last address; the
     # widest, 33057-33150, is 94 registers, inside the Modbus limit of 125.
     # Grid power at 33263 cannot join the fast block: 33073-33264 is 192.
+    # The fast block already covers SLOW_SPANS, so those need no request of
+    # their own while the device accepts it. PV energy today at 33035 is not
+    # covered, and the block is deliberately not widened to reach it: 116
+    # registers is wider than anything ever sent to a real logger, and one that
+    # hangs or drops its connection over it can refuse new ones for minutes,
+    # leaving voltage control blind. poll() reads it alone, and rarely.
     FAST_SPANS: RegisterSpans = ((33073, 33073), (33135, 33150))
     FAST_PV_SPANS: RegisterSpans = ((33057, 33058), *FAST_SPANS)
     GRID_SPANS: RegisterSpans = ((33263, 33264),)
@@ -666,16 +676,62 @@ class SolisClient:
     SLOW_PV_SPANS: RegisterSpans = ((33035, 33035), *SLOW_SPANS)
     BLOCK_FAILURES_BEFORE_NARROW = 2
 
+    def poll(
+        self,
+        slow: SlowMetrics | None,
+        pv_enabled: bool,
+        meter_voltage_enabled: bool = False,
+        *,
+        slow_due: bool = True,
+        pv_today_due: bool = True,
+    ) -> tuple[Reading, SlowMetrics]:
+        """Take one sample, refreshing the slow metrics when they are due.
+
+        They come out of the fast block at no extra round trip. A device that
+        refuses that block gets the separate slow request instead, and only
+        when due: adding the slow spans to every narrow poll would delay the
+        voltage reading on exactly the loggers that are slowest already.
+        """
+        spans = self.FAST_PV_SPANS if pv_enabled else self.FAST_SPANS
+        if slow is None:
+            slow_due = pv_today_due = True
+        if slow_due and spans in self.narrow_spans:
+            # Before the power registers, so the voltage is the fresher one.
+            slow = self.poll_slow(pv_enabled)
+            slow_due = False
+        pv_today = slow.pv_today_kwh if slow is not None else None
+        if slow_due and pv_enabled and pv_today_due:
+            try:
+                block = self._input_block(33035, 33035)
+            except ModbusResponseError:
+                # A single span has no narrower form to fall back to, but a busy
+                # gateway's one refusal must not cost the session either: some
+                # loggers then refuse to reconnect for minutes.
+                block = self._input_block(33035, 33035)
+            pv_today = self._decode_pv_today(block)
+        registers = self._input_registers(spans)
+        if slow is None or slow_due:
+            if all(first in registers for first, _last in self.SLOW_SPANS):
+                slow = self._decode_slow(registers, pv_today)
+            else:  # The block was refused just now, so only its spans were read.
+                slow = self.poll_slow(pv_enabled)
+        return self._complete_poll(registers, slow, pv_enabled, meter_voltage_enabled), slow
+
     def poll_slow(self, pv_enabled: bool) -> SlowMetrics:
         registers = self._input_registers(self.SLOW_PV_SPANS if pv_enabled else self.SLOW_SPANS)
+        return self._decode_slow(
+            registers, self._decode_pv_today(registers) if pv_enabled else None
+        )
+
+    @staticmethod
+    def _decode_pv_today(registers: dict[int, int]) -> float:
+        return checked(registers[33035] / 10, 0, 1000, "PV energy today")
+
+    def _decode_slow(self, registers: dict[int, int], pv_today: float | None) -> SlowMetrics:
         temperature = self._signed_16(registers[33093]) / 10
         checked(temperature, -50, 150, "inverter temperature")
         status_code = registers[33095]
         fault_words = [registers[address] for address in range(33116, 33121)]
-        pv_today = None
-        if pv_enabled:
-            pv_today = registers[33035] / 10
-            checked(pv_today, 0, 1000, "PV energy today")
         return SlowMetrics(
             inverter_temperature_c=temperature,
             inverter_status_code=status_code,
@@ -688,6 +744,16 @@ class SolisClient:
         self, slow: SlowMetrics, pv_enabled: bool, meter_voltage_enabled: bool = False
     ) -> Reading:
         registers = self._input_registers(self.FAST_PV_SPANS if pv_enabled else self.FAST_SPANS)
+        return self._complete_poll(registers, slow, pv_enabled, meter_voltage_enabled)
+
+    def _complete_poll(
+        self,
+        registers: dict[int, int],
+        slow: SlowMetrics,
+        pv_enabled: bool,
+        meter_voltage_enabled: bool,
+    ) -> Reading:
+        """Read the grid block and decode it with the fast registers."""
         meter_enabled = meter_voltage_enabled and self._meter_register_available()
         grid, meter_sample_monotonic = self._grid_registers(meter_enabled)
 
@@ -1156,6 +1222,11 @@ class HypervoltCurrentActuator:
             "telemetry_age_s": (
                 round(max(0.0, now - state.updated_monotonic), 1)
                 if state.updated_monotonic is not None
+                else None
+            ),
+            "last_frame_age_s": (
+                round(max(0.0, now - state.last_frame_monotonic), 1)
+                if state.last_frame_monotonic is not None
                 else None
             ),
         }
@@ -4006,6 +4077,7 @@ def main() -> int:
     last_reading: Reading | None = None
     slow_metrics: SlowMetrics | None = None
     last_slow_poll = 0.0
+    last_pv_today_poll = 0.0
     last_error: str | None = None
     connection_error = ""
     health = ConnectionHealth()
@@ -4189,14 +4261,24 @@ def main() -> int:
                         client.connect()
                         health.reconnects += 1
                         redial = False
-                    if slow_metrics is None or now_monotonic - last_slow_poll >= args.slow_interval:
-                        slow_metrics = client.poll_slow(args.pv)
-                        last_slow_poll = now_monotonic
-                    last_reading = client.poll_fast(
+                    slow_due = (
+                        slow_metrics is None or now_monotonic - last_slow_poll >= args.slow_interval
+                    )
+                    pv_today_due = slow_due and (
+                        slow_metrics is None
+                        or now_monotonic - last_pv_today_poll >= PV_TODAY_INTERVAL_S
+                    )
+                    last_reading, slow_metrics = client.poll(
                         slow_metrics,
                         args.pv,
                         meter_voltage_enabled=args.meter_voltage or args.dynamic_voltage_control,
+                        slow_due=slow_due,
+                        pv_today_due=pv_today_due,
                     )
+                    if slow_due:
+                        last_slow_poll = now_monotonic
+                    if pv_today_due:
+                        last_pv_today_poll = now_monotonic
                     sampled_at = time.time()
                     health.succeeded(sampled_at, (time.perf_counter() - poll_started) * 1000)
                     reconnect_attempt = 0

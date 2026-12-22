@@ -146,6 +146,11 @@ class HypervoltState:
     true_milli_amps: int | None = None
     watt_hours: int | None = None
     updated_monotonic: float | None = None
+    # When the link last delivered any frame, a pong included. An idle car can
+    # leave `updated_monotonic` standing still for hours, so only this tells a
+    # quiet charger from a dead link. Kept across a reconnect, because opening
+    # a socket proves nothing about the charger's side answering.
+    last_frame_monotonic: float | None = None
     # Always None. It said why Hypervolt refused the separate session
     # socket, which it has since retired; kept so the stream field stays.
     session_error: str | None = None
@@ -195,7 +200,9 @@ class HypervoltWebSocket:
         self.host = host
         self._buffer = b""
         # When any frame (a pong included) last arrived, for the keepalive.
+        # Starts at the open so a socket that never sends anything is caught too.
         self.last_frame_monotonic = time.monotonic()
+        self.received_frame = False
 
     def handshake(self, path: str, headers: dict[str, str]) -> None:
         key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
@@ -278,6 +285,7 @@ class HypervoltWebSocket:
                 continue
             fin, opcode, payload = frame
             self.last_frame_monotonic = time.monotonic()
+            self.received_frame = True
             if not fin:
                 raise HypervoltProtocolError("a fragmented Hypervolt websocket message arrived")
             if opcode == 0x8:
@@ -662,6 +670,8 @@ class HypervoltClient:
             # A bound, so that a flood cannot hold the caller.
             for _ in range(self.max_messages_per_poll):
                 text = ws.poll_recv()
+                if ws.received_frame:
+                    self.state.last_frame_monotonic = ws.last_frame_monotonic
                 if text is None:
                     break
                 self.heard = True

@@ -133,7 +133,7 @@ with 1-based reference 33252 so `_registers` puts raw 33251 on the wire.
 appears in one output and not another:
 
 1. `Reading` (the dataclass)
-2. `poll_fast` or `poll_slow` (decode it)
+2. `_complete_poll` or `_decode_slow` (decode it)
 3. `render` and `print_once` (terminal output)
 4. `stream_payload` (the JSON contract the Swift app decodes)
 5. `Recorder.CSV_FIELDS`, `Recorder._record` and `reading_from_record`

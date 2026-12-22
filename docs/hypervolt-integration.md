@@ -71,8 +71,12 @@ existing decision, not a fork of it.
 
 `HypervoltClient.poll()` drains the sync socket without blocking and updates
 `HypervoltClient.state`, a `HypervoltState` with `charging`,
-`true_milli_amps`, `watt_hours` and the monotonic time of the last update. A
-message that has only partly arrived stays in the buffer for the next call.
+`true_milli_amps`, `watt_hours`, the monotonic time of the last update and,
+separately, of the last frame of any kind. The two differ while the car is
+idle: updates may stop, but the link still answers pings. The stream carries
+them as `telemetry_age_s` and `last_frame_age_s`.
+
+A message that has only partly arrived stays in the buffer for the next call.
 
 Connecting is the part that waits: up to three round trips, each with the ten
 second `--hypervolt-timeout`. `HypervoltLink` in `solis_poll.py` runs it on a
