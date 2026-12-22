@@ -28,6 +28,13 @@ versioning](https://semver.org/spec/v2.0.0.html).
 - An Octopus rate limit is waited out for longer each time, up to 15 minutes, and
   the plan already read is used meanwhile.
 
+- The voltage history is kept in SQLite's write-ahead mode. Each limit change cost
+  four waits for the disk on the control loop for the history alone, and now
+  almost none; the recovery journal still waits for every write. An existing file is
+  switched when it is opened. While the monitor runs there are two more files
+  beside it, ending in `-wal` and `-shm`; a program that reads the history needs
+  write access to the folder.
+
 ### Fixed
 
 - "Too many requests" from Octopus is no longer answered with a new token and the
@@ -49,6 +56,9 @@ versioning](https://semver.org/spec/v2.0.0.html).
 - A Hypervolt login that is refused without the connection being closed is
   reported and tried again with a growing delay. The charger showed as connected,
   with no readings and no error.
+- The daily voltage summary starts at midnight on the two days the clocks change.
+  It started an hour out, so it could miss the day's first hour or count the last
+  one of the day before.
 - A Hypervolt login service that is failing is no longer reported as having
   refused the login.
 - A limit the controller has changed always goes back to the household's own,

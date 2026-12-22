@@ -1388,9 +1388,14 @@ class VoltageHistoryStore:
         self.path = path
         self.retention_days = retention_days
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # SQLite gives the files it keeps beside this one the same permissions.
+        if not path.exists():
+            path.touch(mode=0o600)
+        os.chmod(path, 0o600)
         # The control loop waits for this. SQLite's own 5 s is most of the way to
         # a sample being too old to act on.
         self.connection = sqlite3.connect(path, timeout=1.0)
+        self._write_ahead()
         self.connection.execute(
             """
             CREATE TABLE IF NOT EXISTS voltage_minutes (
@@ -1428,11 +1433,28 @@ class VoltageHistoryStore:
             """
         )
         self.connection.commit()
-        os.chmod(path, 0o600)
         self.last_sample_at: float | None = None
         self.last_retention_at = 0.0
         self.last_flush_at: float | None = None
         self.pending_minute: _PendingVoltageMinute | None = None
+
+    def _write_ahead(self) -> None:
+        """Commit without waiting for the disk, or for whoever is reading.
+
+        Every commit made the control loop wait for four syncs, on an SD card
+        for what only feeds charts. A power cut can now lose the last rows but
+        not damage the file. The recovery journal still syncs every write.
+        """
+        try:
+            # An older file can change mode only while nobody else has it open.
+            # Not waited for: it works as it is, and is tried at the next start.
+            self.connection.execute("PRAGMA busy_timeout = 0")
+            (mode,) = self.connection.execute("PRAGMA journal_mode = WAL").fetchone()
+        except sqlite3.OperationalError:
+            mode = None
+        if mode == "wal":
+            self.connection.execute("PRAGMA synchronous = NORMAL")
+        self.connection.execute("PRAGMA busy_timeout = 1000")
 
     def record_sample(
         self,
@@ -1580,7 +1602,9 @@ class VoltageHistoryStore:
 
     def daily_summary(self, now: datetime) -> dict[str, Any]:
         self._flush_pending_minute()
-        start = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        # From a date without an offset: `now` carries the one in force now, which
+        # on the two clock-change days is not the one at midnight.
+        start = datetime(now.year, now.month, now.day).timestamp()
         row = self.connection.execute(
             """
             SELECT min(voltage_min), max(voltage_max),

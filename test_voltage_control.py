@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import errno
 import json
+import os
 import sqlite3
 import tempfile
 import time
 import unittest
 from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1109,6 +1111,107 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
                 observer.execute("SELECT sample_count FROM voltage_minutes").fetchone()[0], 2
             )
             observer.close()
+
+    @staticmethod
+    def read_only(path: Path) -> sqlite3.Connection:
+        """As the Wattlark hub opens it to serve the control history."""
+        return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.1)
+
+    def record_minutes(self, store: VoltageHistoryStore, *minutes: int) -> None:
+        decision = DynamicVoltageController(DynamicVoltageConfiguration()).decision
+        for minute in minutes:
+            store.record_sample(minute * 60, 220, -2, 10_000, decision)
+
+    def test_history_writes_do_not_wait_for_the_disk_or_a_reader(self):
+        """Each commit took four syncs on the control loop's thread."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "history.sqlite3"
+            store = VoltageHistoryStore(path)
+            query = store.connection.execute
+            self.assertEqual(query("PRAGMA journal_mode").fetchone(), ("wal",))
+            self.assertEqual(query("PRAGMA synchronous").fetchone(), (1,))  # NORMAL
+            self.assertEqual(query("PRAGMA busy_timeout").fetchone(), (1000,))
+            self.record_minutes(store, 1, 2)
+            count = "SELECT count(*) FROM voltage_minutes"
+            reader = self.read_only(path)
+            reader.execute("BEGIN")
+            self.assertEqual(reader.execute(count).fetchone(), (2,))
+            started = time.monotonic()
+            self.record_minutes(store, 3, 4)
+            self.assertLess(time.monotonic() - started, 0.5)
+            reader.close()
+            for name in ("history.sqlite3", "history.sqlite3-wal", "history.sqlite3-shm"):
+                self.assertEqual(oct(path.with_name(name).stat().st_mode)[-3:], "600", name)
+            other = self.read_only(path)
+            self.assertEqual(other.execute(count).fetchone(), (4,))
+            other.close()
+            store.close()
+            after = self.read_only(path)
+            self.assertEqual(after.execute(count).fetchone(), (4,))
+            after.close()
+
+    def test_an_older_history_is_carried_over_even_while_it_is_being_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "history.sqlite3"
+            store = VoltageHistoryStore(path)
+            self.record_minutes(store, 1, 2)
+            store.close()
+            old = sqlite3.connect(path)
+            self.assertEqual(old.execute("PRAGMA journal_mode=DELETE").fetchone(), ("delete",))
+            old.close()
+
+            reader = self.read_only(path)
+            reader.execute("BEGIN")
+            reader.execute("SELECT count(*) FROM voltage_minutes").fetchone()
+            started = time.monotonic()
+            store = VoltageHistoryStore(path)
+            self.assertLess(time.monotonic() - started, 0.5)
+            # Without the new mode, the old one keeps its own guarantees.
+            self.assertEqual(
+                store.connection.execute("PRAGMA synchronous").fetchone(), (2,)
+            )  # FULL
+            reader.close()
+            self.record_minutes(store, 3)
+            store.close()
+
+            store = VoltageHistoryStore(path)
+            query = store.connection.execute
+            self.assertEqual(query("PRAGMA journal_mode").fetchone(), ("wal",))
+            self.assertEqual(query("SELECT count(*) FROM voltage_minutes").fetchone(), (3,))
+            store.close()
+
+    def test_the_daily_summary_starts_at_midnight_on_clock_change_days(self):
+        """The offset at the time of asking was used for midnight as well."""
+        previous = os.environ.get("TZ")
+
+        def restore() -> None:
+            os.environ.pop("TZ", None)
+            if previous is not None:
+                os.environ["TZ"] = previous
+            time.tzset()
+
+        self.addCleanup(restore)
+        os.environ["TZ"] = "Europe/London"
+        time.tzset()
+        decision = DynamicVoltageController(DynamicVoltageConfiguration()).decision
+        for name, day in (
+            ("clocks go back", datetime(2026, 10, 25)),
+            ("clocks go forward", datetime(2027, 3, 28)),
+            ("ordinary", datetime(2026, 6, 10)),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                store = VoltageHistoryStore(Path(directory) / "history.sqlite3")
+                for when, voltage in (
+                    (day - timedelta(minutes=1), 199.0),
+                    (day, 201.0),
+                    (day + timedelta(minutes=30), 251.0),
+                    (day + timedelta(hours=12), 240.0),
+                ):
+                    store.record_sample(when.timestamp(), voltage, -1, 10_000, decision)
+                summary = store.daily_summary((day + timedelta(hours=13)).astimezone())
+                store.close()
+                self.assertEqual(summary["lowest_voltage_v"], 201.0)
+                self.assertEqual(summary["highest_voltage_v"], 251.0)
 
     def test_import_actuator_scales_deduplicates_rate_limits_and_restores(self):
         client = FakeClient()

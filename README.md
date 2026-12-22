@@ -297,7 +297,12 @@ it has not exited after 15 seconds, the app reports pending restoration and
 retains the process instead of launching another one. Minute-history transactions
 are committed once per minute in steady operation, on meaningful events, and on
 close; an abrupt crash can lose the current uncommitted history, not the separately
-flushed safety journal. The history only feeds charts and the daily summary, so
+flushed safety journal. A power cut can also lose the last rows committed, because
+the history does not wait for the disk. While the poller runs, the newest rows are
+in `voltage-history.sqlite3-wal`, so copy the file only once the poller has
+stopped. Reading it needs write access to its folder, which SQLite uses to keep
+that file and `voltage-history.sqlite3-shm`. The folder must be on a local disk, not a network
+share. The history only feeds charts and the daily summary, so
 control never depends on it: a file that is locked, full or read-only is a warning
 and is tried again every minute, and a damaged one is renamed to
 `voltage-history.sqlite3.damaged-<time>` and a new one started.

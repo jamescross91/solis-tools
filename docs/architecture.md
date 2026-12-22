@@ -431,6 +431,12 @@ samples and only real writes or operating-state transitions enter the event log.
 SQLite telemetry transactions are batched for 60 seconds, with event and close
 flushes. `OptionalVoltageHistory` stands between them and the control loop: any
 error is a warning, waits at most a second, and closes the store for a minute.
+The file is in write-ahead mode with `synchronous=NORMAL`, so a commit does not
+wait for a reader and syncs the disk only when SQLite folds its log back into the
+file, about once in 1000 pages; it used to take four syncs on the control loop's
+thread every time. A file in the older mode is switched when it is opened, unless
+somebody is reading it at that moment. It then stays as it was, with its own full
+syncs, until the next start.
 Safety-journal writes are independent and durable before transmission.
 Sensitivity observations use signed measured grid-power responses and expire
 even if no later command occurs. The menu-bar lifecycle serialises asynchronous
