@@ -5,7 +5,7 @@ import XCTest
 @testable import SolisMenuBar
 
 /// Answers every hub with the same settings and records where each request went.
-private final class HubsTransport: HubHTTPTransport, @unchecked Sendable {
+final class HubsTransport: HubHTTPTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var requests: [URLRequest] = []
 

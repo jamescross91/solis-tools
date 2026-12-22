@@ -58,6 +58,8 @@ final class HubSource: TelemetrySource {
 
     private let continuation: AsyncStream<TelemetryEvent>.Continuation
     private let settings: HubSourceSettings
+    private let transport: any HubTransport
+    private let historyTransport: any HubHTTPTransport
     /// Starts as saved and grows as the hub says where it is.
     private var connection: HubConnectionSettings
     private var network: HubNetworkState?
@@ -72,18 +74,24 @@ final class HubSource: TelemetrySource {
     private var attention = false
     private var link = HubLinkInfo()
 
-    init(settings: HubSourceSettings) {
+    init(
+        settings: HubSourceSettings,
+        transport: any HubTransport = URLSessionHubTransport(),
+        historyTransport: any HubHTTPTransport = URLSessionHTTPTransport()
+    ) {
         let (stream, continuation) = makeTelemetryStream()
         events = stream
         self.continuation = continuation
         self.settings = settings
+        self.transport = transport
+        self.historyTransport = historyTransport
         connection = settings.connection
     }
 
     func start() {
         guard client == nil else { return }
         continuation.yield(.status(.connecting))
-        let client = HubClient(auth: settings.auth)
+        let client = HubClient(auth: settings.auth, transport: transport)
         let resolver = HubEndpointResolver()
         self.client = client
         self.resolver = resolver
@@ -255,7 +263,9 @@ final class HubSource: TelemetrySource {
     /// do, and the next connection asks for the whole gap again.
     private func startBackfill(from endpoint: HubEndpoint) {
         backfillTask?.cancel()
-        let history = HubHistoryClient(endpoint: endpoint, auth: settings.auth)
+        let history = HubHistoryClient(
+            endpoint: endpoint, auth: settings.auth, transport: historyTransport
+        )
         let now = Date()
         let longSince = longProgress.begin(now: now)
         let controlSince = controlProgress.begin(now: now)

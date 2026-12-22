@@ -127,14 +127,20 @@ final class HubSettingsModel: ObservableObject {
 
     private let defaults: UserDefaults
     private let credentials: HubCredentials
+    private let transport: any HubHTTPTransport
     /// The token stored now, to tell when the form names another hub.
     private var savedToken: String
     private var resolver: HubEndpointResolver?
     private var discoveryTask: Task<Void, Never>?
 
-    init(defaults: UserDefaults = .standard, credentials: HubCredentials = HubCredentials()) {
+    init(
+        defaults: UserDefaults = .standard,
+        credentials: HubCredentials = HubCredentials(),
+        transport: any HubHTTPTransport = URLSessionHTTPTransport()
+    ) {
         self.defaults = defaults
         self.credentials = credentials
+        self.transport = transport
         let lan = defaults.string(forKey: HubSettingsStore.lanKey) ?? ""
         let legacyRemote = defaults.string(forKey: HubSettingsStore.remoteKey) ?? ""
         if let address = defaults.string(forKey: HubSettingsStore.addressKey) {
@@ -287,7 +293,9 @@ final class HubSettingsModel: ObservableObject {
         testState = .running
         Task {
             do {
-                let result = try await HubConnectionTester.test(candidates: candidates, auth: auth)
+                let result = try await HubConnectionTester.test(
+                    candidates: candidates, auth: auth, transport: transport
+                )
                 let status = result.status
                 testState = .succeeded(
                     "Hub \(status.hubVersion) answered on the \(result.endpoint.kind.label) address. "
@@ -362,7 +370,8 @@ struct HubSettingsSection: View {
             Text(
                 "The token and the Cloudflare Access pair are stored in the macOS Keychain, never in "
                     + "preferences or logs. At home the hub is used directly over this network, once "
-                    + "it has proved it holds the token; away, through its public address."
+                    + "it has proved it is yours; away, through its public address. An http address "
+                    + "is not encrypted, so anyone who can listen in on this network can read the token."
             )
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -447,7 +456,7 @@ struct HubSettingsSection: View {
                 }
                 if chosen.isEmpty {
                     // A hub on the network is used only once it is known to be
-                    // this one, and only after it proves it holds the token.
+                    // this one, and only after it proves it.
                     Text("A hub found here is used once you choose it, or connect once with its address.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
