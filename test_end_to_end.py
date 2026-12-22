@@ -750,6 +750,11 @@ class HypervoltPriorityTests(unittest.TestCase):
         self.assertAlmostEqual(hypervolt_details["charging_power_kw"], 31.5 * 215.5 / 1000, 2)
         self.assertEqual(hypervolt_details["session_energy_kwh"], 4.2)
         self.assertIsNotNone(hypervolt_details["telemetry_age_s"])
+        self.assertIsInstance(hypervolt_details["last_frame_age_s"], float)
+        # An update is itself a frame, so the link is never older than the values.
+        self.assertLessEqual(
+            hypervolt_details["last_frame_age_s"], hypervolt_details["telemetry_age_s"]
+        )
 
 
 class OctopusChargeWindowTests(unittest.TestCase):

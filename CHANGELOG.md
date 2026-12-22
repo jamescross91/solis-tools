@@ -7,6 +7,10 @@ versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `hypervolt_actuator.last_frame_age_s` in the stream says how long ago the
+  link to the charger last delivered anything, keepalive replies included.
+  Readings may stop while the car is idle, which made `telemetry_age_s` look
+  the same for an idle charger and a lost one.
 - `ev-priority battery|ev|balanced` on stdin changes `--ev-priority` on the
   running poller, and `voltage_control.live_settings` says it can. A Wattlark
   hub used to restart the poller for this, and the data logger then refused

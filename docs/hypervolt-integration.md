@@ -69,9 +69,12 @@ existing decision, not a fork of it.
 
 ## Reading from the charger
 
-`HypervoltClient.poll()` drains both sockets without blocking and updates
+`HypervoltClient.poll()` drains the sync socket without blocking and updates
 `HypervoltClient.state`, a `HypervoltState` with `charging`,
-`true_milli_amps`, `watt_hours` and the monotonic time of the last update.
+`true_milli_amps`, `watt_hours`, the monotonic time of the last update and,
+separately, of the last frame of any kind. The two differ while the car is
+idle: updates may stop, but the link still answers pings. The stream carries
+them as `telemetry_age_s` and `last_frame_age_s`.
 
 `HypervoltState.is_charging(now, stale_age_s)` is deliberately fail-closed:
 if the last update is older than `stale_age_s` (`--ev-stale-age`, default

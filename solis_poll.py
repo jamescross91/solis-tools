@@ -947,6 +947,11 @@ class HypervoltCurrentActuator:
                 if state.updated_monotonic is not None
                 else None
             ),
+            "last_frame_age_s": (
+                round(max(0.0, now - state.last_frame_monotonic), 1)
+                if state.last_frame_monotonic is not None
+                else None
+            ),
         }
 
 
