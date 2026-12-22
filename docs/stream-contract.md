@@ -70,7 +70,10 @@ positive when discharging. The menu bar displays imports as positive via
 convention in the data.
 
 **Nullable fields.** `pv_kw` and `pv_today_kwh` are null unless `--pv` is given.
-`meter_voltage_v` is null unless `--meter-voltage` or dynamic control is enabled.
+`meter_voltage_v` is null unless `--meter-voltage` or dynamic control is enabled,
+and while the meter reads a voltage outside 100 to 300 V, as it may in a power
+cut. The rest of the reading is still live then, `error` is null, and
+`voltage_control` says why in `reason` with the state `Suspended`.
 `type_definition` is null on firmware that does not expose register 35000.
 `last_sample_age_s` is null before the first success. `error` carries the last
 failure while the previous good reading is still being served, so a non-null
@@ -96,7 +99,7 @@ optional, so an older read-only poller still decodes.
 | `estimated_voltage_sensitivity_v_per_kw` | Recent measured response estimate, or null |
 | `import_actuator`, `export_actuator` | Register diagnostics described below |
 | `export_write_validated` | Whether matching endpoint evidence permits export writes; UI may use this gate but must not infer it |
-| `import_demand_ceiling_w` | Current import-session demand ceiling; follows estimated external demand plus headroom after discounting settled controller-induced demand (not while import is within 300 W of the ceiling, when the ceiling is what holds demand down), and is re-anchored by a manual limit change, or null outside a session |
+| `import_demand_ceiling_w` | Current import-session demand ceiling; follows estimated external demand plus headroom after discounting settled controller-induced demand (not while import is within 300 W of the ceiling, when the ceiling is what holds demand down), and never exceeds a limit set in the Solis app, or null outside a session |
 | `recent_events` | Up to 20 recent events from the running process. **Present in the first sample and whenever the log has changed since the previous sample; absent otherwise.** Consumers keep the last list they received; the menu-bar app does this in `MonitorStore` |
 | `daily_summary` | Current local-day aggregates, refreshed approximately once a minute, or null |
 | `recovery_note` | Startup recovery explanation, or null |
@@ -156,7 +159,8 @@ Events contain `timestamp`, `state`, `action`, `mode`, `message`, `voltage_v`,
 fields make held, increased, reduced and restored limits explicit without
 parsing prose. Suppressed command proposals are holding samples rather than
 activity events. Manual limit adoption produces a holding event whose previous
-and new limits identify the external change. Populated daily summaries contain `lowest_voltage_v`,
+and new limits identify the external change. A limit set outside the configured
+range is not adopted: its event and the state `Suspended` say so. Populated daily summaries contain `lowest_voltage_v`,
 `highest_voltage_v`, `import_regulating_s`, `export_regulating_s`,
 `emergency_interventions`, `maximum_import_kw`, `maximum_export_kw` and
 `average_grid_kw`. These are observed sample aggregates, not an energy meter.
