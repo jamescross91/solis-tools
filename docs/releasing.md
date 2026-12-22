@@ -43,8 +43,10 @@ CI also:
 - installs the exact candidate source archive with Homebrew on macOS and Linux.
 
 The Homebrew jobs build from source, so they run only when a pull request
-changes `solis_poll.py` or `Formula/`. Ordinary feature PRs skip them and finish
-with the fast Python, lint, type and Swift checks.
+changes what the formula packages (the Python modules, `pyproject.toml`, the
+Swift sources), `Formula/`, or how CI tests it. Other PRs skip them and finish
+with the fast Python, lint, type and Swift checks. The `Homebrew` check reports
+on every PR either way: it passes when both installs passed or none was needed.
 
 ## 3. Automatic publication
 
