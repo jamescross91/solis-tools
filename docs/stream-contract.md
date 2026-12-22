@@ -182,7 +182,8 @@ flags passed by the app are recognised.
 
 **Cadence.** One object per poll, emitted whether or not the poll succeeded — a
 failed poll re-emits the last good reading with `error` set. Fields sourced from
-the slow poll only change every `--slow-interval`. The top-level `cadence`
+the slow poll only change every `--slow-interval`, and `pv_today_kwh` at most
+once a minute. The top-level `cadence`
 object reports the interval the poller will wait before its next sample and
 whether it is idling.
 

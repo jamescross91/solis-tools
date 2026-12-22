@@ -16,6 +16,15 @@ versioning](https://semver.org/spec/v2.0.0.html).
   hub used to restart the poller for this, and the data logger then refused
   new connections for minutes, so a change took about five minutes to land.
 
+### Changed
+
+- Temperature, inverter state and faults come out of the block every poll
+  already reads, where they used to cost a request of their own every
+  `--slow-interval`. Daily PV energy, the one value outside that block, is read
+  at most once a minute. On a slow data logger a request takes seconds, so the
+  polls that carried one reached the voltage controller late. No read is wider
+  than before, and a logger that refuses the block is polled as it was.
+
 ### Fixed
 
 - The import ceiling rises again while import is pinned at it. Import the

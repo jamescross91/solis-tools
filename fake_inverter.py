@@ -16,7 +16,8 @@ Run it to drive the real monitor with no hardware:
 It can also inject the faults that are otherwise impossible to reproduce:
 ``--corrupt-after`` starts returning a nonsense battery-power register,
 ``--drop-after`` closes the connection, so the reconnect path can be tested, and
-``--max-read`` refuses wide block reads the way a limited logger would.
+``--max-read`` refuses wide block reads the way a limited logger would, or with
+``--over-max-read`` leaves them unanswered or answers with too few registers.
 ``--grid-charging`` puts the bank in the state the voltage controller acts on.
 """
 
@@ -81,13 +82,16 @@ class FakeInverter:
         corrupt_until: int | None = None,
         drop_after: int | None = None,
         max_read: int | None = None,
+        over_max_read: str = "refuse",
     ):
         self.bank = dict(hybrid_bank() if bank is None else bank)
         self.corrupt_after = corrupt_after
         self.corrupt_until = corrupt_until
         self.drop_after = drop_after
         self.max_read = max_read
+        self.over_max_read = over_max_read
         self.reads = 0
+        self.input_reads: list[tuple[int, int]] = []
         self.writes: list[tuple[int, int]] = []
         self.connections = 0
         self.active_connections = 0
@@ -147,8 +151,16 @@ class FakeInverter:
                     if self.drop_after is not None and self.reads > self.drop_after:
                         return
                     if function == READ_INPUT_REGISTERS:
+                        self.input_reads.append((address, value))
                         if self.max_read is not None and value > self.max_read:
-                            self._send_error(connection, header, unit, function, ILLEGAL_DATA_VALUE)
+                            if self.over_max_read == "short":
+                                self._send_registers(
+                                    connection, header, unit, function, address, self.max_read
+                                )
+                            elif self.over_max_read == "refuse":
+                                self._send_error(
+                                    connection, header, unit, function, ILLEGAL_DATA_VALUE
+                                )
                         else:
                             self._send_registers(connection, header, unit, function, address, value)
                     elif function == READ_HOLDING_REGISTERS:
@@ -244,6 +256,13 @@ def main() -> int:
         help="refuse input-register reads wider than this many registers",
     )
     parser.add_argument(
+        "--over-max-read",
+        choices=("refuse", "stall", "short"),
+        default="refuse",
+        help="what a read wider than --max-read gets: a Modbus exception, no answer, "
+        "or too few registers (default: refuse)",
+    )
+    parser.add_argument(
         "--string-inverter",
         action="store_true",
         help="report the string-inverter family in register 35000",
@@ -272,6 +291,7 @@ def main() -> int:
         corrupt_until=arguments.corrupt_until,
         drop_after=arguments.drop_after,
         max_read=arguments.max_read,
+        over_max_read=arguments.over_max_read,
     )
     inverter.serve()
     print(f"fake Solis inverter listening on 127.0.0.1:{inverter.port}", flush=True)

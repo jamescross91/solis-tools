@@ -32,7 +32,7 @@ crash journal, so safety behaviour can be tested with deterministic samples.
 
 | Layer | What it holds |
 | --- | --- |
-| Register map | `INVERTER_FAULTS`, `STATUS_LABELS`, the `*_SPANS` on `SolisClient` and the addresses inside `poll_slow` / `poll_fast` |
+| Register map | `INVERTER_FAULTS`, `STATUS_LABELS`, the `*_SPANS` on `SolisClient` and the addresses inside `_decode_slow` / `_complete_poll` |
 | Client | `SolisClient` — connect, read, decode, range-check |
 | Recording | `Recorder` — CSV/JSONL append, bounded history restore |
 | Presentation | `render`, `sparkline`, `bar`, `fit`, `Palette` |
@@ -115,17 +115,33 @@ still passes through `_registers`, so its call-site reference is 33252.
 Power flows change continuously; temperature, inverter state, fault words and
 daily energy do not. `--interval` (0.5 s) drives the fast read;
 new menu-bar configurations explicitly select 2 s instead.
-`--slow-interval` (10 s) drives the rest.
+`--slow-interval` (10 s) drives the rest, except that daily PV energy is read at
+most once a minute.
 
 Each poll is as few requests as the Modbus limit of 125 registers allows,
 because a request through a Wi-Fi data logger is a round trip of tens of
-milliseconds however few registers it carries. The fast poll reads raw
-33073–33150 (33057–33150 with `--pv`), covering grid voltage, battery direction,
-state of charge, BMS fault words, house load and battery power, then 33263–33264
-(33251–33264 with meter voltage). Grid power cannot join the first block: 33073
-to 33264 is 192 registers. The slow poll reads 33093–33120 (33035–33120 with
-`--pv`) as one block. A device that answers a block read with a Modbus
-exception is read span by span for that poll, and after two consecutive
+milliseconds however few registers it carries, and of seconds on some. A poll
+reads raw 33073–33150 (33057–33150 with `--pv`), covering grid voltage, battery
+direction, state of charge, BMS fault words, house load and battery power, then
+33263–33264 (33251–33264 with meter voltage). Grid power cannot join the first
+block: 33073 to 33264 is 192 registers.
+
+The first block also holds temperature, inverter state and the fault words, so
+when those are due `SolisClient.poll` decodes them from it rather than asking
+again. Only PV energy today, 33035, lies outside, and it is read by itself.
+Widening the block to 33035–33150 would save that request too, but at 116
+registers it is wider than anything sent to a real logger so far. A refusal
+would be harmless; a logger that hangs or drops the connection over it would
+not, because some refuse new connections for minutes, and software cannot undo
+that. The widest read therefore stays at 94 until 116 has been tried on
+hardware.
+
+A logger that refuses the first block has the slow registers read separately,
+33093–33120 (33035–33120 with `--pv`), when they are due and before the power
+registers, so the voltage the controller acts on is no older for it.
+
+A device that answers a block read with a Modbus exception, or with too few
+registers, is read span by span for that poll, and after two consecutive
 refusals for the rest of the run; a transport failure propagates unchanged, so
 a dead link is detected no later than before. The meter/PCC register is probed
 once per run rather than on every fast poll, because firmware without it
