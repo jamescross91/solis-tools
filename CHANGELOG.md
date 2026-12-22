@@ -33,6 +33,7 @@ versioning](https://semver.org/spec/v2.0.0.html).
   the controller climbed above the chosen value. It is now the most the
   controller will set until it is changed again, restarts included. Set it to
   the configured maximum to give the controller its whole range back.
+  The stream says so when it is what stops the import ceiling rising.
 - A limit set outside the configured range suspends control of that direction,
   with the reason, until it is back in range. It used to stop the monitor. So
   did a change made during an unconfirmed write, which also kept it from

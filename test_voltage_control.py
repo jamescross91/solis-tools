@@ -523,6 +523,7 @@ class ControllerTests(unittest.TestCase):
         more = controller.evaluate(sample(7, voltage=220, grid_kw=-15.9), 16_000, 5_000)
         self.assertEqual(more.action, ControlAction.HOLDING)
         self.assertEqual(more.desired_limit_w, 16_000)
+        self.assertEqual(more.reason, "maximum permitted import of 16 kW reached")
         self.assertEqual(controller.import_demand_ceiling_w, 16_000)
 
     def test_import_ceiling_excludes_demand_released_by_its_own_command(self):

@@ -1026,7 +1026,11 @@ class DynamicVoltageController:
                     current_w,
                     sample,
                     filtered,
-                    f"{c.import_headroom_w / 1_000:g} kW demand headroom reached",
+                    # Not the demand's doing: the household's own limit is one of
+                    # these, and nobody would look for it under another name.
+                    f"maximum permitted import of {self.import_maximum_w / 1_000:g} kW reached"
+                    if current_w >= self.import_maximum_w
+                    else f"{c.import_headroom_w / 1_000:g} kW demand headroom reached",
                 )
             return self._normal_decision(
                 "import", desired, sample, filtered, ControlAction.INCREASING
