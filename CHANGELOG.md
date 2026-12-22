@@ -67,6 +67,8 @@ versioning](https://semver.org/spec/v2.0.0.html).
   finished. It used to report the restoration as pending for good.
 - A poller newer than the menu bar is reported as one to upgrade for, and the
   message stays. It showed "Connection degraded" or "Stopped".
+- When its own poller stops, the menu bar says why above the last reading. It
+  said only "Connection failed".
 - The menu bar shows no figures once stopped, where the last ones used to
   stay as if they were current.
 - Disconnect lasts until you connect again or restart the app; opening the
@@ -85,9 +87,11 @@ versioning](https://semver.org/spec/v2.0.0.html).
 - A change the hub applied without restarting its poller, such as the EV
   priority, is no longer reported as "already running these settings", and the
   question before it no longer promises a restart.
-- The menu bar's voltage control charts show every emergency and the lowest
-  and highest voltages. On the 24 h view a single emergency was drawn about
-  one time in ten.
+- The menu bar's voltage control charts show every emergency they hold and the
+  lowest and highest voltages. The longer views keep one sample in 30 seconds,
+  and drew only some of those, so a short emergency was usually left out. In
+  Hub mode one from before the app connected can still be missing, because the
+  hub keeps its own day of history the same way.
 - After a dropped connection the menu bar asks the hub only for the history it
   missed, not for the whole day again (about 3 MB before compression).
 

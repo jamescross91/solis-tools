@@ -206,7 +206,7 @@ final class PollerProcessSourceTests: XCTestCase {
     func testAPollerThatFinishesRestoringLateIsReportedStopped() async throws {
         let (source, log) = try makeSource(
             script: """
-                trap 'sleep 1; echo "voltage control shutdown: restore deferred" >&2; exit 0' TERM
+                trap 'sleep 1; echo "voltage control shutdown: restore deferred" >&2; sleep 0.5; exit 0' TERM
                 printf '%s' '\(line(poll: 1))'
                 echo
                 while true; do sleep 0.1; done

@@ -45,7 +45,7 @@ struct DashboardView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     hubDetectedBanners
-                    hubStatusBanner
+                    statusBanner
                     hubSourceWarnings
                     if showingSettings || needsSetup {
                         settings
@@ -218,10 +218,11 @@ struct DashboardView: View {
 
     /// Hub mode: unreachable, or reachable with its poller restarting. The
     /// last data stays below with its age; this app never starts its own
-    /// poller to fill the gap.
+    /// poller to fill the gap. Direct mode: why this Mac's poller stopped,
+    /// which the header alone ("Connection failed") does not say.
     @ViewBuilder
-    private var hubStatusBanner: some View {
-        if isHubMode, let message = hubBannerMessage, !showingSettings {
+    private var statusBanner: some View {
+        if let message = monitor.bannerMessage, !showingSettings {
             VStack(alignment: .leading, spacing: 4) {
                 Label(message, systemImage: "wifi.exclamationmark")
                     .font(.caption.weight(.semibold))
@@ -269,16 +270,6 @@ struct DashboardView: View {
             .padding(10)
             .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
         }
-    }
-
-    private var hubBannerMessage: String? {
-        if let detail = monitor.statusDetail {
-            return detail
-        }
-        if case let .failed(message) = monitor.state {
-            return message
-        }
-        return nil
     }
 
     @ViewBuilder
@@ -684,11 +675,13 @@ struct DashboardView: View {
     }
 
     private var waitingMessage: String {
-        if isDisconnected {
-            return "Nothing is read until you connect again."
-        }
+        // First, because after Disconnect it is that the poller has not
+        // finished putting the inverter's limits back.
         if case let .failed(message) = monitor.state {
             return message
+        }
+        if isDisconnected {
+            return "Nothing is read until you connect again."
         }
         if isHubMode {
             return "Waiting for the first reading from the hub."
@@ -1252,7 +1245,7 @@ struct DashboardView: View {
         if exportValidated {
             return "Export register 43074 is validated for this inverter."
         }
-        if draft.dynamicExportEnabled {
+        if draft.dynamicVoltageEnabled, draft.dynamicExportEnabled {
             return "Export regulation is on, but this inverter's export validation is not confirmed yet. "
                 + "The poller does not start without it. Turning export regulation off is always possible; "
                 + "turning it on again needs the validation."

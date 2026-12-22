@@ -192,6 +192,8 @@ final class PollerProcessSource: TelemetrySource {
                             self?.retainedPollerFinished(finished)
                         }
                     }
+                    // Finished while that was being set: nothing calls it then.
+                    guard running.isRunning else { break }
                     emit(.status(.failed("Restoration is still pending. The poller is retained; try stopping again.")))
                     emit(.shutdownMessage("Restoration is still pending; the poller has not been replaced."))
                     return false

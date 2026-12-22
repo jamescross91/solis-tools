@@ -177,6 +177,20 @@ final class MonitorStore: ObservableObject {
         }
     }
 
+    /// Why the reading on screen is no longer being updated, for the dashboard
+    /// to say above it. In Direct mode with no reading yet the whole view says
+    /// it instead. Only the end of a poller's own words is given: that is what
+    /// explains why it stopped, and it may have written for days before.
+    var bannerMessage: String? {
+        if policy.mode == .hub, let statusDetail {
+            return statusDetail
+        }
+        guard case let .failed(message) = state, policy.mode == .hub || latestReceived != nil else {
+            return nil
+        }
+        return message.split(whereSeparator: \.isNewline).suffix(3).joined(separator: "\n")
+    }
+
     func exportControlValidated(host: String, port: Int, slave: Int) -> Bool {
         guard let activeConfiguration else { return false }
         return activeConfiguration.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

@@ -657,6 +657,28 @@ final class MonitorStoreModeTests: XCTestCase {
         XCTAssertNotNil(fixture.store.latest)
     }
 
+    /// With a reading on screen the dashboard said only "Connection failed",
+    /// so the message that a newer poller needs a newer app was never seen.
+    func testDirectModeSaysWhyThereAreNoNewReadings() async throws {
+        let fixture = try makeFixture(mode: .direct)
+        fixture.store.startIfConfigured()
+        await fixture.store.waitUntilIdle()
+        let poller = try XCTUnwrap(fixture.log.locals.first)
+        poller.emit(.envelope(try envelope(timestamp: "2026-08-19T16:30:00+01:00")))
+        try await settle()
+        XCTAssertNil(fixture.store.bannerMessage)
+
+        // Everything the poller ever wrote comes with its end.
+        poller.emit(.status(.failed("old\nolder\nTraceback\n\nin main\nOSError: no route")))
+        try await settle()
+        XCTAssertEqual(fixture.store.bannerMessage, "Traceback\nin main\nOSError: no route")
+
+        poller.emit(.unsupportedSchema(3))
+        try await settle()
+        await fixture.store.waitUntilIdle()
+        XCTAssertEqual(fixture.store.bannerMessage?.contains("Upgrade"), true)
+    }
+
     // MARK: Hub discovery in Direct mode
 
     /// Multicast DNS leaves at least a second between its first two queries,
