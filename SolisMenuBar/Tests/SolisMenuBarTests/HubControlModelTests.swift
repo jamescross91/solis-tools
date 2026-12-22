@@ -17,8 +17,16 @@ private final class HubsTransport: HubHTTPTransport, @unchecked Sendable {
         recorded.filter { $0.httpMethod == method }
     }
 
+    /// How long each answer takes.
+    let delay: Duration
+
+    init(delay: Duration = .zero) {
+        self.delay = delay
+    }
+
     func fetch(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         lock.withLock { requests.append(request) }
+        try await Task.sleep(for: delay)
         let response = HTTPURLResponse(
             url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil
         )!
@@ -139,6 +147,43 @@ final class HubControlModelTests: XCTestCase {
         await model.addressesFound(for: found)
         XCTAssertEqual(model.draft.minimumVoltage, 210)
         XCTAssertEqual(transport.recorded.count, 1)
+    }
+
+    /// The view cancels a load when another address turns up, and the form was
+    /// then left "reading" for good, with Reload disabled.
+    func testALoadCancelledByAnotherAddressIsMadeAgain() async {
+        let transport = HubsTransport(delay: .milliseconds(300))
+        let model = HubControlModel(transport: transport)
+        let hub = target("hub-a.local", token: "token")
+        await model.targetChanged(
+            to: HubAdminTarget(
+                connection: HubConnectionSettings(preferredHubID: "hub-1"), auth: HubAuth(token: "token")
+            )
+        )
+        let first = Task { await model.addressesFound(for: hub) }
+        while transport.recorded.isEmpty {
+            await Task.yield()
+        }
+        // One still being answered is left alone.
+        await model.addressesFound(for: hub)
+        XCTAssertEqual(transport.recorded.count, 1)
+        first.cancel()
+        await first.value
+
+        await model.addressesFound(for: hub)
+        XCTAssertEqual(model.loadState, .loaded)
+    }
+
+    func testAFormEmptiedWhileLookingForTheHubSaysWhatIsMissing() async {
+        let model = HubControlModel(transport: HubsTransport())
+        await model.targetChanged(
+            to: HubAdminTarget(
+                connection: HubConnectionSettings(preferredHubID: "hub-1"), auth: HubAuth(token: "token")
+            )
+        )
+        XCTAssertEqual(model.loadState, .searching)
+        await model.targetChanged(to: nil)
+        XCTAssertEqual(model.loadState, .failed("Enter the hub address and token above first."))
     }
 
     /// A new EV priority reaches a running poller without a restart, and was

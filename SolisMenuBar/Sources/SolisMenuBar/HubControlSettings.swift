@@ -68,6 +68,9 @@ final class HubControlModel: ObservableObject {
     private(set) var loadedTarget: HubAdminTarget?
     private var client: HubAdminClient?
     private var generation = 0
+    /// The last load was cancelled half way, so it will never report back. The
+    /// view cancels one whenever what it follows changes.
+    private var loadCancelled = false
     private let transport: any HubHTTPTransport
 
     init(transport: any HubHTTPTransport = URLSessionHTTPTransport()) {
@@ -98,7 +101,7 @@ final class HubControlModel: ObservableObject {
 
     /// Follows the form: a different hub drops everything shown for the old one.
     func targetChanged(to target: HubAdminTarget?) async {
-        guard target != loadedTarget || loadState == .idle else { return }
+        guard target != loadedTarget || loadState == .idle || target == nil else { return }
         forget()
         await load(from: target)
     }
@@ -108,12 +111,13 @@ final class HubControlModel: ObservableObject {
     /// new hub.
     func addressesFound(for target: HubAdminTarget?) async {
         switch loadState {
-        case .searching, .failed:
-            guard let target, !target.candidates.isEmpty else { return }
-            await load(from: target)
-        case .idle, .loading, .loaded:
-            return
+        case .searching, .failed: break
+        // Another address arriving cancels a load that an earlier one began.
+        case .loading where loadCancelled: break
+        case .idle, .loading, .loaded: return
         }
+        guard let target, !target.candidates.isEmpty else { return }
+        await load(from: target)
     }
 
     func load(from target: HubAdminTarget?) async {
@@ -129,6 +133,7 @@ final class HubControlModel: ObservableObject {
         }
         generation += 1
         let mine = generation
+        loadCancelled = false
         loadState = .loading
         do {
             let (client, state) = try await HubAdminClient.connect(
@@ -143,7 +148,11 @@ final class HubControlModel: ObservableObject {
             applyState = .idle
             loadState = .loaded
         } catch {
-            guard mine == generation, !Task.isCancelled else { return }
+            guard mine == generation else { return }
+            guard !Task.isCancelled else {
+                loadCancelled = true
+                return
+            }
             forget()
             loadState = .failed(error.localizedDescription)
         }
