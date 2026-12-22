@@ -63,6 +63,10 @@ final class MonitorStore: ObservableObject {
     /// denied, say). The hub-detected guard then cannot see a hub, so it fails
     /// open, and the person is told rather than left to assume it is working.
     @Published private(set) var discoveryWarning: String?
+    /// The person chose Disconnect, so opening the dashboard must not connect
+    /// again by itself. Kept in memory only: a restart of the app, at login
+    /// for one, goes back to monitoring.
+    @Published private(set) var isDisconnected = false
 
     let menuPresentation = MenuBarPresentation()
 
@@ -98,8 +102,9 @@ final class MonitorStore: ObservableObject {
 
     private static let closedMenuRefreshInterval: TimeInterval = 5
     /// Long enough for a slow first Bonjour answer: a hub missed here lets the
-    /// local poller start beside it.
-    private static let initialScanTimeout: TimeInterval = 3.0
+    /// local poller start beside it. Longer than the resolver gives an empty
+    /// scan, so that in the ordinary case it is the resolver that decides.
+    static let initialScanTimeout: TimeInterval = HubEndpointResolver.initialScanAllowance + 1.5
 
     init(
         defaults: UserDefaults = .standard,
@@ -121,15 +126,23 @@ final class MonitorStore: ObservableObject {
     var isRunning: Bool {
         switch state {
         case .stopped: false
-        // A hub that is unreachable is still being retried by its source, so
-        // it counts as running; otherwise every popover open would restart it.
-        case .failed: policy.mode == .hub && source != nil
+        // A hub that is unreachable or a poller that has just died is being
+        // retried by its source, so it counts as running; otherwise every
+        // popover open would restart it and start its backoff again.
+        case .failed: source != nil
         default: true
         }
     }
 
+    /// What the menu bar may show as now. Nothing once stopped: the last
+    /// reading was otherwise left there looking live for as long as the app
+    /// ran, with nothing beside it to say so.
+    private var menuReading: InverterReading? {
+        state == .stopped ? nil : latestReceived?.reading
+    }
+
     var menuSymbol: String {
-        if latestReceived?.reading.alarms.contains(where: { $0.severity == "fault" }) == true {
+        if menuReading?.alarms.contains(where: { $0.severity == "fault" }) == true {
             return "exclamationmark.triangle.fill"
         }
         switch state {
@@ -141,7 +154,7 @@ final class MonitorStore: ObservableObject {
     }
 
     var hasMenuAlert: Bool {
-        if latestReceived?.reading.alarms.contains(where: { $0.severity == "fault" }) == true {
+        if menuReading?.alarms.contains(where: { $0.severity == "fault" }) == true {
             return true
         }
         switch state {
@@ -151,7 +164,7 @@ final class MonitorStore: ObservableObject {
     }
 
     var menuStatusLabel: String {
-        if latestReceived?.reading.alarms.contains(where: { $0.severity == "fault" }) == true {
+        if menuReading?.alarms.contains(where: { $0.severity == "fault" }) == true {
             return "Solis inverter fault"
         }
         switch state {
@@ -190,10 +203,24 @@ final class MonitorStore: ObservableObject {
         }
     }
 
+    /// The dashboard opened: start whatever is set up and not running, unless
+    /// the person disconnected it.
+    func resumeOnDashboardOpen() {
+        guard !isDisconnected else { return }
+        startIfConfigured()
+    }
+
+    /// "Disconnect". Lasts until the person connects again.
+    func disconnect() {
+        isDisconnected = true
+        stop()
+    }
+
     /// Direct mode only. Refused outright in Hub mode, so no caller can start
     /// a local poller while a hub is the controller.
     func start(configuration: MonitorConfiguration) {
         guard policy.mode == .direct else { return }
+        isDisconnected = false
         lifecycleRevision += 1
         let revision = lifecycleRevision
         let previous = lifecycleTask
@@ -216,6 +243,7 @@ final class MonitorStore: ObservableObject {
     /// Hub mode only.
     func startHub() {
         guard policy.mode == .hub else { return }
+        isDisconnected = false
         lifecycleRevision += 1
         let revision = lifecycleRevision
         let previous = lifecycleTask
@@ -229,6 +257,10 @@ final class MonitorStore: ObservableObject {
     }
 
     func stop(clearReading: Bool = false) {
+        stop(clearReading: clearReading, endingIn: .stopped)
+    }
+
+    private func stop(clearReading: Bool = false, endingIn finalState: State) {
         lifecycleRevision += 1
         let previous = lifecycleTask
         lifecycleTask = Task {
@@ -238,7 +270,7 @@ final class MonitorStore: ObservableObject {
                 // With no source (Direct mode held back by a hub) nothing
                 // emits .stopped, so the state would never leave "degraded".
                 statusDetail = nil
-                setState(.stopped)
+                setState(finalState)
                 if clearReading {
                     clearReadings()
                 }
@@ -277,6 +309,7 @@ final class MonitorStore: ObservableObject {
     @discardableResult
     func switchToHub() -> Bool {
         guard loadHubSettings() != nil else { return false }
+        isDisconnected = false
         lifecycleRevision += 1
         let revision = lifecycleRevision
         let previous = lifecycleTask
@@ -303,6 +336,7 @@ final class MonitorStore: ObservableObject {
     @discardableResult
     func switchToDirect(hubServiceConfirmedStopped: Bool) -> Bool {
         guard hubServiceConfirmedStopped else { return false }
+        isDisconnected = false
         lifecycleRevision += 1
         let revision = lifecycleRevision
         let previous = lifecycleTask
@@ -472,10 +506,10 @@ final class MonitorStore: ObservableObject {
             apply(status)
         case let .unsupportedSchema(version):
             // A schema the app cannot read will not fix itself; say so rather than
-            // sitting on "degraded" indefinitely.
-            stop()
+            // sitting on "degraded" indefinitely. Said once everything has
+            // stopped, because the source reports its own stop on the way.
             let error = StreamError.unsupportedSchema(version)
-            setState(.failed(error.localizedDescription))
+            stop(endingIn: .failed(error.localizedDescription))
         case let .shutdownMessage(message):
             shutdownMessage = message
         case let .executablePath(path):
@@ -595,7 +629,7 @@ final class MonitorStore: ObservableObject {
         lastMenuUpdate = now
         menuPresentation.update(
             MenuBarSnapshot(
-                reading: latestReceived?.reading,
+                reading: menuReading,
                 symbol: menuSymbol,
                 hasAlert: hasMenuAlert,
                 statusLabel: menuStatusLabel

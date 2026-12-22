@@ -79,6 +79,9 @@ struct DashboardView: View {
                     if showingSettings || needsSetup {
                         settings
                     } else if let sample = monitor.latest {
+                        if isDisconnected {
+                            disconnectedNotice
+                        }
                         status(sample)
                         metrics(sample.reading, control: sample.voltageControl)
                         if let schedule = sample.voltageControl?.octopusSchedule {
@@ -119,8 +122,8 @@ struct DashboardView: View {
         })
         .onAppear {
             pendingMode = monitor.policy.mode
-            if !needsSetup, !monitor.isRunning {
-                connect()
+            if !needsSetup {
+                monitor.resumeOnDashboardOpen()
             }
         }
         // "Switch to Hub" from a banner changes the mode while the settings
@@ -139,6 +142,12 @@ struct DashboardView: View {
 
     private var isHubMode: Bool {
         activeMode == .hub
+    }
+
+    /// Typed, because the views below use it in ternaries.
+    private var isDisconnected: Bool {
+        let disconnected: Bool = monitor.isDisconnected
+        return disconnected
     }
 
     private var needsSetup: Bool {
@@ -200,7 +209,7 @@ struct DashboardView: View {
                         .font(.subheadline.weight(.semibold))
                     Text(
                         "Only one controller may talk to the inverter. This Mac will not start or "
-                            + "restart its own poller until you choose."
+                            + "restart its own poller until you choose or the hub leaves the network."
                     )
                     .font(.caption)
                     .fixedSize(horizontal: false, vertical: true)
@@ -661,14 +670,28 @@ struct DashboardView: View {
         return summary
     }
 
+    /// Above the last reading, which stays on screen after Disconnect.
+    private var disconnectedNotice: some View {
+        HStack {
+            Label("Disconnected", systemImage: "pause.circle")
+                .font(.caption.weight(.semibold))
+            Spacer()
+            Button("Connect") {
+                connect()
+            }
+        }
+        .padding(10)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
+    }
+
     private var waiting: some View {
         VStack(spacing: 12) {
             PlaceholderView(
-                title: "Connecting",
+                title: isDisconnected ? "Disconnected" : "Connecting",
                 message: waitingMessage,
                 symbol: "network"
             )
-            Button("Retry") {
+            Button(isDisconnected ? "Connect" : "Retry") {
                 connect()
             }
         }
@@ -676,6 +699,9 @@ struct DashboardView: View {
     }
 
     private var waitingMessage: String {
+        if isDisconnected {
+            return "Nothing is read until you connect again."
+        }
         if case let .failed(message) = monitor.state {
             return message
         }
@@ -755,7 +781,7 @@ struct DashboardView: View {
                 .disabled(!hubSettings.isComplete)
                 if monitor.isRunning {
                     Button("Disconnect") {
-                        monitor.stop()
+                        monitor.disconnect()
                     }
                 }
             }
@@ -971,7 +997,7 @@ struct DashboardView: View {
                 )
                 if monitor.isRunning {
                     Button("Disconnect") {
-                        monitor.stop()
+                        monitor.disconnect()
                     }
                 }
             }

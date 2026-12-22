@@ -1,50 +1,53 @@
 import Foundation
 import SolisHubKit
 
-private enum StreamProcessingResult: Sendable {
-    case envelope(StreamEnvelope?)
+enum StreamProcessingResult: Sendable {
+    case envelope(StreamEnvelope)
     case unsupportedSchema(Int)
     case malformed
 }
 
-private actor StreamProcessor {
+/// Turns the poller's stdout into envelopes, one line at a time. Its chunks
+/// must arrive in the order they were read; `launch` sees to that.
+actor StreamProcessor {
     private var buffer = Data()
-    private let decoder: JSONDecoder = {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return decoder
-    }()
+    private var malformedInARow = 0
 
-    func consume(_ data: Data) -> StreamProcessingResult {
+    /// One stray line on stdout is skipped without a word. This many with no
+    /// sample between them is a stream that is not being understood.
+    static let toleratedMalformedLines = 3
+    private static let maximumLineBytes = 1 << 20
+
+    /// Everything the chunk completed, in order. Each envelope counts, not
+    /// only the newest: the event log, the Octopus plan and the configuration
+    /// are sent once, in whichever sample they changed.
+    func consume(_ data: Data) -> [StreamProcessingResult] {
         buffer.append(data)
-        var latest: StreamEnvelope?
-        var searchStart = buffer.startIndex
-        while searchStart < buffer.endIndex,
-              let newline = buffer[searchStart...].firstIndex(of: 0x0A) {
-            let line = buffer[searchStart..<newline]
-            searchStart = buffer.index(after: newline)
+        var results: [StreamProcessingResult] = []
+        while let newline = buffer.firstIndex(of: 0x0A) {
+            let line = Data(buffer[buffer.startIndex..<newline])
+            // Taken out before it is read, so that a line that cannot be read
+            // is not met again on every later chunk.
+            buffer.removeSubrange(buffer.startIndex...newline)
             guard !line.isEmpty else { continue }
-            let envelope: StreamEnvelope
             do {
-                envelope = try decoder.decode(StreamEnvelope.self, from: Data(line))
+                results.append(.envelope(try StreamDecoder.decode(line)))
+                malformedInARow = 0
+            } catch let StreamError.unsupportedSchema(version) {
+                results.append(.unsupportedSchema(version))
+                return results
             } catch {
-                return .malformed
+                malformedInARow += 1
+                if malformedInARow >= Self.toleratedMalformedLines {
+                    results.append(.malformed)
+                }
             }
-            guard envelope.schemaVersion == StreamDecoder.supportedSchemaVersion else {
-                return .unsupportedSchema(envelope.schemaVersion)
-            }
-            // UI telemetry is a snapshot. If several complete frames arrive in
-            // one read, rendering only the newest avoids replaying stale work.
-            latest = envelope
         }
-        if searchStart > buffer.startIndex {
-            buffer.removeSubrange(buffer.startIndex..<searchStart)
-        }
-        if buffer.count > 1 << 20 {
+        if buffer.count > Self.maximumLineBytes {
             buffer.removeAll(keepingCapacity: false)
-            return .malformed
+            results.append(.malformed)
         }
-        return .envelope(latest)
+        return results
     }
 }
 
@@ -79,12 +82,21 @@ final class PollerProcessSource: TelemetrySource {
     private var retryAttempt = 0
     private var terminationRequested = false
     private var streamProcessor: StreamProcessor?
+    private var chunkInput: AsyncStream<Data>.Continuation?
     private var dashboardVisible = false
 
     private static let maximumBufferedBytes = 1 << 20
     private static let maximumRetryDelay: TimeInterval = 60
+    /// Putting one captured limit back takes a poller about 12 s, and it may
+    /// first wait 11 s for a refresh from Octopus to finish.
+    private let restorationTimeout: TimeInterval
 
-    init(configuration: MonitorConfiguration, canLaunch: @escaping @MainActor () -> Bool) {
+    init(
+        configuration: MonitorConfiguration,
+        restorationTimeout: TimeInterval = 25,
+        canLaunch: @escaping @MainActor () -> Bool
+    ) {
+        self.restorationTimeout = restorationTimeout
         let (stream, continuation) = makeTelemetryStream()
         events = stream
         self.continuation = continuation
@@ -149,6 +161,8 @@ final class PollerProcessSource: TelemetrySource {
         errorPipe = nil
         errorBuffer.removeAll(keepingCapacity: true)
         streamProcessor = nil
+        chunkInput?.finish()
+        chunkInput = nil
         emit(.status(.stopped))
     }
 
@@ -166,22 +180,43 @@ final class PollerProcessSource: TelemetrySource {
                 terminationRequested = true
                 running.terminate()
             }
-            let deadline = Date().addingTimeInterval(15)
+            let deadline = Date().addingTimeInterval(restorationTimeout)
             while running.isRunning {
                 if Date() >= deadline {
+                    // Nobody is waiting for it any more, so it has to say
+                    // itself when it has finished. It is only ever tidied up
+                    // after: what replaces it is the person's choice.
+                    running.terminationHandler = { [weak self] terminated in
+                        let finished = ObjectIdentifier(terminated)
+                        Task { @MainActor [weak self] in
+                            self?.retainedPollerFinished(finished)
+                        }
+                    }
                     emit(.status(.failed("Restoration is still pending. The poller is retained; try stopping again.")))
                     emit(.shutdownMessage("Restoration is still pending; the poller has not been replaced."))
                     return false
                 }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
-            let diagnostics = String(data: errorBuffer, encoding: .utf8) ?? ""
-            emit(.shutdownMessage(diagnostics.components(separatedBy: .newlines).last {
-                $0.contains("voltage control shutdown:") && ($0.contains("deferred") || $0.contains("failed"))
-            }))
+            reportRestoration()
         }
         clearStoppedProcess()
         return true
+    }
+
+    private func retainedPollerFinished(_ finished: ObjectIdentifier) {
+        guard let process, ObjectIdentifier(process) == finished else { return }
+        reportRestoration()
+        clearStoppedProcess()
+    }
+
+    /// What the poller said about putting the limits back, or nothing when it
+    /// had nothing to report.
+    private func reportRestoration() {
+        let diagnostics = String(data: errorBuffer, encoding: .utf8) ?? ""
+        emit(.shutdownMessage(diagnostics.components(separatedBy: .newlines).last {
+            $0.contains("voltage control shutdown:") && ($0.contains("deferred") || $0.contains("failed"))
+        }))
     }
 
     private func launch() {
@@ -216,31 +251,43 @@ final class PollerProcessSource: TelemetrySource {
         let errors = Pipe()
         let streamProcessor = StreamProcessor()
         self.streamProcessor = streamProcessor
+        self.chunkInput?.finish()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments(for: configuration)
         process.standardInput = input
         process.standardOutput = output
         process.standardError = errors
 
-        output.fileHandleForReading.readabilityHandler = { [weak self, streamProcessor] handle in
-            let data = handle.availableData
-            guard !data.isEmpty else { return }
-            Task(priority: .utility) { [weak self, streamProcessor] in
-                switch await streamProcessor.consume(data) {
-                case let .envelope(envelope):
-                    if let envelope {
-                        await self?.deliver(envelope)
-                    }
-                case let .unsupportedSchema(version):
-                    await self?.unsupportedStreamSchema(version)
-                case .malformed:
-                    await self?.malformedStream()
+        // One reader for the whole run. A task for each chunk does not promise
+        // to run them in order, and a line is often split across two.
+        var captured: AsyncStream<Data>.Continuation?
+        let chunks = AsyncStream<Data> { captured = $0 }
+        let chunkInput = captured!
+        self.chunkInput = chunkInput
+        Task(priority: .utility) { [weak self, streamProcessor] in
+            for await chunk in chunks {
+                for result in await streamProcessor.consume(chunk) {
+                    self?.handle(result, from: streamProcessor)
                 }
             }
         }
+        output.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            guard !data.isEmpty else {
+                // End of file. The handler would be called again at once, and
+                // for ever, for as long as it is installed.
+                handle.readabilityHandler = nil
+                chunkInput.finish()
+                return
+            }
+            chunkInput.yield(data)
+        }
         errors.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty else { return }
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.errorBuffer.append(data)
@@ -346,17 +393,18 @@ final class PollerProcessSource: TelemetrySource {
         ExecutableLocator.locate(named: "solis-poll", environmentOverride: "SOLIS_POLL_PATH")
     }
 
-    private func deliver(_ envelope: StreamEnvelope) {
-        retryAttempt = 0
-        emit(.envelope(envelope))
-    }
-
-    private func unsupportedStreamSchema(_ version: Int) {
-        emit(.unsupportedSchema(version))
-    }
-
-    private func malformedStream() {
-        emit(.status(.degraded(nil)))
+    private func handle(_ result: StreamProcessingResult, from processor: StreamProcessor) {
+        // A line still being read when its run ended says nothing about now.
+        guard processor === streamProcessor else { return }
+        switch result {
+        case let .envelope(envelope):
+            retryAttempt = 0
+            emit(.envelope(envelope))
+        case let .unsupportedSchema(version):
+            emit(.unsupportedSchema(version))
+        case .malformed:
+            emit(.status(.degraded(nil)))
+        }
     }
 
     private func processTerminated(status: Int32) {
@@ -367,6 +415,8 @@ final class PollerProcessSource: TelemetrySource {
         outputPipe = nil
         errorPipe = nil
         streamProcessor = nil
+        chunkInput?.finish()
+        chunkInput = nil
         guard shouldRun else { return }
         let message = String(data: errorBuffer, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines)

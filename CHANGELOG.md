@@ -58,6 +58,20 @@ versioning](https://semver.org/spec/v2.0.0.html).
   question or answer let a second controller start.
 - The menu bar no longer drops a good connection to a typed hub address when
   it also finds that hub by Bonjour.
+- A line on the poller's output that the menu bar cannot read no longer stops
+  every sample after it, and samples that arrive together are all used, in
+  order. Before, the activity log, the Octopus plan or the control settings
+  could be missed until they next changed.
+- The menu bar waits up to 25 seconds, not 15, for its poller to put the
+  inverter's limits back, and says so when one that needed longer has
+  finished. It used to report the restoration as pending for good.
+- A poller newer than the menu bar is reported as one to upgrade for, and the
+  message stays. It showed "Connection degraded" or "Stopped".
+- The menu bar shows no figures once stopped, where the last ones used to
+  stay as if they were current.
+- Disconnect lasts until you connect again or restart the app; opening the
+  dashboard used to connect by itself. Opening it no longer restarts a poller
+  that is waiting to try again after a crash.
 
 ## 0.10.0
 

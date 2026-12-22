@@ -107,6 +107,9 @@ public struct HubSettingsState: Decodable, Sendable, Equatable {
     public let hypervolt: HubHypervoltAccount
     public let octopus: HubOctopusAccount
     /// Whether the change restarted the hub's poller; absent on a plain GET.
+    /// False does not mean nothing changed: a running poller takes an EV
+    /// priority change without a restart, and with voltage control off a
+    /// change is saved for when it is next on.
     public let restarted: Bool?
     /// The login command's own confirmation, after a sign-in.
     public let message: String?

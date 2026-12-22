@@ -391,9 +391,25 @@ public enum StreamDecoder {
         return decoder
     }
 
+    /// Read only to tell a newer schema from a corrupt line when the full
+    /// decode has failed: a schema that removed a field never gets as far as
+    /// the version check otherwise.
+    private struct SchemaProbe: Decodable {
+        let schemaVersion: Int?
+    }
+
     public static func decode(_ data: Data) throws -> StreamEnvelope {
         let decoder = makeJSONDecoder()
-        let envelope = try decoder.decode(StreamEnvelope.self, from: data)
+        let envelope: StreamEnvelope
+        do {
+            envelope = try decoder.decode(StreamEnvelope.self, from: data)
+        } catch {
+            if let version = (try? decoder.decode(SchemaProbe.self, from: data))?.schemaVersion,
+               version != supportedSchemaVersion {
+                throw StreamError.unsupportedSchema(version)
+            }
+            throw error
+        }
         guard envelope.schemaVersion == supportedSchemaVersion else {
             throw StreamError.unsupportedSchema(envelope.schemaVersion)
         }

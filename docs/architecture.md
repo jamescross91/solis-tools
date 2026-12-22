@@ -232,7 +232,10 @@ child-process code described above, moved rather than rewritten, and is the
 default (Direct mode). `HubSource` wraps the `SolisHubKit` client. Both feed the
 same receive path, so every view is unchanged. A `ConnectionPolicy` decides
 whether a local poller may start: never in Hub mode, and in Direct mode not
-while a hub is advertised until the user has decided.
+while a hub is advertised until the user has decided. A hub that stops being
+advertised frees the launch it was holding, so a hub whose machine is only
+restarting can come back to find the Mac's poller running; the dashboard then
+asks again, but does not stop it.
 
 ## SolisMenuBar
 
