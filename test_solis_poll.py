@@ -17,6 +17,7 @@ from solis_poll import (
     AttentionChannel,
     ConnectionHealth,
     DeviceInfo,
+    ModbusResponseError,
     Reading,
     Recorder,
     RecordingError,
@@ -50,6 +51,7 @@ class FakeModbusClient:
         self.missing = set(missing)
         self.glitch_wide_reads = glitch_wide_reads
         self.refuse_wide_reads = refuse_wide_reads
+        self.refuse_addresses: list[int] = []  # each refused once, in order
         self.calls = []
 
     def read_input_registers(self, *, address, count, device_id):
@@ -57,6 +59,9 @@ class FakeModbusClient:
         addresses = range(address, address + count)
         if self.missing.intersection(addresses):
             return FakeResponse([], exception_code=2)
+        if self.refuse_addresses and self.refuse_addresses[0] in addresses:
+            del self.refuse_addresses[0]
+            return FakeResponse([], exception_code=0x0B)
         if self.max_count is not None and count > self.max_count:
             return FakeResponse([], exception_code=3)
         if count > 16 and self.glitch_wide_reads > 0:
@@ -292,6 +297,21 @@ class ModbusPollingTests(unittest.TestCase):
         self.assertEqual(self.wire(client), [(33057, 94), (33263, 2)])
         reading, slow = client.poll(slow, pv_enabled=True)
         self.assertEqual(reading.pv_today_kwh, 12.6)
+
+    def test_one_refusal_of_pv_energy_today_does_not_cost_the_session(self):
+        """The caller reconnects on any ConnectionError, which a refusal is."""
+        client = fake_solis(self.bank)
+        _, slow = client.poll(None, pv_enabled=True)
+        self.wire(client)
+        client.client.refuse_addresses = [33035]
+        reading, slow = client.poll(slow, pv_enabled=True)
+        self.assert_full_reading(reading)
+        self.assertEqual(self.wire(client), [(33035, 1), (33035, 1), (33057, 94), (33263, 2)])
+
+        # Refused again at once, it is a fault and reported as one.
+        client.client.refuse_addresses = [33035, 33035]
+        with self.assertRaises(ModbusResponseError):
+            client.poll(slow, pv_enabled=True)
 
     def test_a_refused_fast_block_falls_back_to_the_separate_slow_poll(self):
         client = fake_solis(self.bank, max_count=20)

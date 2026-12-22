@@ -129,6 +129,7 @@ block: 33073 to 33264 is 192 registers.
 The first block also holds temperature, inverter state and the fault words, so
 when those are due `SolisClient.poll` decodes them from it rather than asking
 again. Only PV energy today, 33035, lies outside, and it is read by itself.
+One refusal of that read is retried at once rather than costing the session.
 Widening the block to 33035–33150 would save that request too, but at 116
 registers it is wider than anything sent to a real logger so far. A refusal
 would be harmless; a logger that hangs or drops the connection over it would

@@ -621,7 +621,14 @@ class SolisClient:
             slow_due = False
         pv_today = slow.pv_today_kwh if slow is not None else None
         if slow_due and pv_enabled and pv_today_due:
-            pv_today = self._decode_pv_today(self._input_block(33035, 33035))
+            try:
+                block = self._input_block(33035, 33035)
+            except ModbusResponseError:
+                # A single span has no narrower form to fall back to, but a busy
+                # gateway's one refusal must not cost the session either: some
+                # loggers then refuse to reconnect for minutes.
+                block = self._input_block(33035, 33035)
+            pv_today = self._decode_pv_today(block)
         registers = self._input_registers(spans)
         if slow is None or slow_due:
             if all(first in registers for first, _last in self.SLOW_SPANS):
