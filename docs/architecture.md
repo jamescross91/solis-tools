@@ -292,12 +292,87 @@ reports the resulting gate so the menu-bar toggle is enabled only for the active
 matching configuration.
 
 Control acquisition carries a monotonic meter-request timestamp through the
-reading; envelope emission time is not evidence of fresh voltage. The runtime
-checks freshness again immediately before writes, including baseline restoration.
-The endpoint-scoped journal uses write-ahead pending commands, file and directory
-fsync, atomic replacement and a process-lifetime endpoint lock. Readback resolves
-an interrupted write to either the prior or intended value; other values suspend
-recovery. Recovered active-session baselines constrain the actuator maximum.
+reading; envelope emission time is not evidence of fresh voltage. The
+endpoint-scoped journal uses write-ahead pending commands, file and directory
+fsync, atomic replacement and a process-lifetime endpoint lock.
+
+### Who owns a limit
+
+The import limit (43488) and the export limit (43074) are owned separately, and
+every rule below applies to each on its own. They are one set, because each was
+added after a limit was lost through a gap between two of the others.
+
+**Whose value is in the register.** `baseline_raw` is the household's own limit,
+the one to hand back. `last_commanded_raw` is what the register held when this
+program last wrote or read it. While the two differ the limit is *outstanding*:
+ours to hand back. It stays outstanding until the baseline is back in the
+register or the household sets another limit, whatever else happens in between: a
+refused write, a lost connection, an emergency on the other limit, a restart.
+
+**The household always wins.** The register is read before every write. A value
+that is neither the old one nor the one being written was set in the Solis app
+(or by an installer), so it becomes the baseline and also the most this program
+will set until the household changes it again. It survives a restart, and a limit
+changed while the monitor was idle or stopped counts too. A value outside the
+configured range is not adopted: control of that direction is suspended, with
+the reason in the stream, nothing is written to it even on the way out, and it
+is looked at again every 5 s. The limit in force when the monitor first ran is
+the baseline but not a cap: taking import above it is what `--maximum-import-kw`
+asks for. Modbus has no compare-and-swap, so a change made in the instant
+between the read and the write cannot be seen.
+
+**When a sample is fresh enough.** Age counts from the start of the meter
+request.
+
+| Write | Rule |
+| --- | --- |
+| A cut | The sample must be under 6 s old when the decision is made. The cut is then always sent, however long the requests in between take. |
+| A raise | The voltage must be under 4 s old when the write is sent, and still clear. If the reads that come first have used the 4 s up, the meter is read again, last. |
+| A baseline nobody is regulating | As a raise, and the voltage must be inside the band by the safety margin. After 10 minutes inside the band without the margin will do. |
+| On the way out | As a raise, but at any voltage: without the monitor, the household's own limit is what should be in force. |
+
+So a data logger can take almost 4 s to answer and still have its limits
+raised; the two reads before a write used to count against the same sample,
+which stopped raises at 1.4 s a reply and cuts at 2.1 s.
+
+**An emergency** reads the live register first, so the cut is counted from a
+limit the household may have just lowered, and never raises it. An inverter that
+refuses that read twice, or lets it time out twice running, is cut from the last
+known limit: at that point the voltage matters more. From a poll that shows an
+emergency to the write takes at most three and a half replies.
+
+**After a cut for the voltage** nothing usually flows any more, because of the
+cut. That is not the end of the session: the limit stays under control for up to
+10 minutes and comes back in normal increase steps while the voltage is clear.
+A flow in the other direction takes over at once.
+
+**When a write is refused.** `WriteDeferred` (too old, no longer clear, not
+taken by the inverter) and `JournalError` (the recovery record cannot be
+written) hold the limit, say why, and try again. They are deliberately not
+connection errors: the link is fine, and dropping the only Modbus session over
+one can leave a data logger refusing connections for minutes. Only a write whose
+outcome is unknown drops the link, and the register is read before anything else
+is written.
+
+**The journal.** No limit is moved without a record on disk of the baseline and
+the value about to be written, with one exception: the baseline itself, which
+needs none, since a restart that finds it in force has nothing to do. A few
+blocks are kept in a `.spare` file beside the journal and given up when the disk
+is full, so cuts continue. After an unclean stop, start-up only reads. A live
+value matching the last or the pending command is ours and goes back by the
+rules above, even above today's configured maximum; anything else is the
+household's.
+
+**If a limit cannot be handed back** the monitor says so: as an event and in the
+stream while running, and on stderr as `baseline restoration deferred` or
+`baseline restoration failed` when stopping. The hub looks for those words.
+
+`test_simulated_plant.py` runs `main()` against a simulated house and checks
+these promises over seeded random runs of slow, lost and refused replies, kills,
+clock steps and changes in the Solis app.
+
+### Import demand
+
 Import regulation starts a per-session ceiling at initial measured grid demand
 plus configured headroom. It follows genuine measured demand in both directions,
 raising promptly but requiring a 500 W fall to persist for 30 seconds before
@@ -307,9 +382,7 @@ demand estimate so the controller cannot ratchet its own ceiling. Upward trackin
 pauses while a command response is pending.
 
 While regulation is active, the runtime checks the typed actuator every five
-seconds and immediately before a normal write. A value changed by another Solis
-client is adopted as the current limit and new journal baseline, and the demand
-ceiling is re-anchored so optimisation continues from the manual value. This
+seconds, unless a write has just read it, and immediately before a write. This
 adds at most one FC03 check per five seconds for the active actuator; it never
 writes an arbitrary register. Suppressed command proposals become holding
 samples and only real writes or operating-state transitions enter the event log.
@@ -338,6 +411,7 @@ See [releasing.md](releasing.md).
 | --- | --- |
 | Decoders, recorder, sparkline | `test_solis_poll.py`, with a fake client |
 | Control, freshness, write recovery, ownership and history | `test_voltage_control.py`, deterministic samples and fake clients |
+| Who owns a limit, whatever goes wrong | `test_simulated_plant.py`, the real `main()` over a virtual clock and a simulated house |
 | Poll loop, reconnect, CLI, recording | `test_end_to_end.py`, real subprocess against `fake_inverter.py` |
 | Python/Swift contract | `SolisHubKit/Tests/`, `SolisMenuBar/Tests/SolisMenuBarTests/` |
 

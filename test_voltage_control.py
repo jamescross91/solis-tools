@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import sqlite3
 import tempfile
@@ -7,9 +8,15 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
-from solis_poll import ImportLimitActuator, Reading, VoltageControlRuntime, VoltageHistoryStore
+from solis_poll import (
+    ImportLimitActuator,
+    Reading,
+    VoltageControlRuntime,
+    VoltageHistoryStore,
+)
 from voltage_control import (
     ControlAction,
     ControllerJournal,
@@ -17,6 +24,7 @@ from voltage_control import (
     DynamicVoltageController,
     ExportControlValidation,
     GridTelemetrySample,
+    JournalError,
     OperatingStateDetector,
     VoltageControlState,
     VoltageFilter,
@@ -486,7 +494,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(rising.desired_limit_w, 10_200)
         self.assertEqual(controller.import_demand_ceiling_w, 13_000)
 
-    def test_manual_import_limit_reanchors_headroom_and_continues_from_there(self):
+    def test_manual_import_limit_reanchors_headroom_and_is_never_exceeded(self):
         controller = self.controller(
             maximum_import_w=22_000,
             import_headroom_w=2_000,
@@ -505,10 +513,11 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(held.action, ControlAction.HOLDING)
         self.assertEqual(held.desired_limit_w, 16_000)
 
-        rising = controller.evaluate(sample(7, voltage=220, grid_kw=-14), 16_000, 5_000)
-        self.assertEqual(rising.action, ControlAction.INCREASING)
-        self.assertEqual(rising.desired_limit_w, 16_200)
-        self.assertEqual(controller.import_demand_ceiling_w, 17_000)
+        # The household chose 16 kW. Demand for more used to take it to 16.2.
+        more = controller.evaluate(sample(7, voltage=220, grid_kw=-15.9), 16_000, 5_000)
+        self.assertEqual(more.action, ControlAction.HOLDING)
+        self.assertEqual(more.desired_limit_w, 16_000)
+        self.assertEqual(controller.import_demand_ceiling_w, 16_000)
 
     def test_import_ceiling_excludes_demand_released_by_its_own_command(self):
         controller = self.controller(
@@ -530,10 +539,22 @@ class ControllerTests(unittest.TestCase):
 
     def test_raw_boundary_causes_immediate_emergency_reduction(self):
         controller = DynamicVoltageController(DynamicVoltageConfiguration(enabled=True))
-        decision = controller.evaluate(sample(0, 215), 10_000, 5_000)
+        decision = controller.evaluate(sample(0, 215, grid_kw=-9), 10_000, 5_000)
         self.assertEqual(decision.state, VoltageControlState.EMERGENCY_LOW_VOLTAGE)
         self.assertTrue(decision.emergency)
-        self.assertEqual(decision.desired_limit_w, 8_000)
+        # 2 kW off what is imported, so the first cut already moves the voltage.
+        self.assertEqual(decision.desired_limit_w, 7_000)
+
+    def test_an_emergency_cut_counts_from_the_import_only_until_the_inverter_follows(self):
+        controller = DynamicVoltageController(DynamicVoltageConfiguration(enabled=True))
+        first = controller.evaluate(sample(0, 214, grid_kw=-9), 14_000, 5_000)
+        self.assertEqual(first.desired_limit_w, 7_000)
+        # Half a second on the import is still falling towards 7 kW. Counting
+        # from it, or from a dip below the limit, would race to the floor.
+        falling = controller.evaluate(sample(0.5, 214, grid_kw=-4), 7_000, 5_000)
+        self.assertEqual(falling.desired_limit_w, 5_000)
+        settled = controller.evaluate(sample(6, 214, grid_kw=-4), 5_000, 5_000)
+        self.assertEqual(settled.desired_limit_w, 2_000)
 
     def test_settle_suppresses_increases_but_not_safety_reductions(self):
         controller = self.controller()
@@ -681,10 +702,24 @@ class ControllerTests(unittest.TestCase):
 
 
 class FakeClient:
+    modbus_exception = ConnectionError
+
     def __init__(self):
         self.raw = 100
         self.export_raw = 50
         self.writes: list[int] = []
+        self.meter_voltage: float | None = 220.0
+        self.meter_reads = 0
+        self.link_up = True
+
+    def read_grid_meter(self) -> tuple[float | None, float, float]:
+        if not self.link_up:
+            raise ConnectionError("no answer")
+        self.meter_reads += 1
+        return self.meter_voltage, -2.0, time.monotonic()
+
+    def limit_retries(self, retries: int) -> None:
+        pass
 
     def read_peak_shaving_limit_raw(self) -> int:
         return self.raw
@@ -752,6 +787,7 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
         self.assertEqual(client.writes, [90])
 
     def test_expired_voltage_during_capture_prevents_recovery_write(self):
+        # Start-up only reads; the restore waits for a voltage it can judge.
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "journal.json"
             ControllerJournal(path).start("old", 100, 50, 90, 50, "old")
@@ -761,10 +797,12 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
                 client, DynamicVoltageConfiguration(enabled=True), 5, path, None, 30
             )  # type: ignore[arg-type]
             runtime.last_meter_monotonic = time.monotonic() - 8
-            with self.assertRaisesRegex(ConnectionError, "expired"):
-                runtime.initialise(reading(0, "Idle"), time.monotonic())
+            runtime.initialise(reading(0, "Idle"), time.monotonic())
             self.assertEqual(client.writes, [])
-            runtime.shutdown()
+            client.link_up = False
+            messages = runtime.shutdown()
+            self.assertEqual(client.writes, [])
+            self.assertIn("baseline restoration failed", messages[0])
 
     def test_sensitivity_ignores_limit_changes_without_measured_power_response(self):
         controller = DynamicVoltageController(
@@ -820,9 +858,12 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
             runtime.update(reading(0, "Idle"), time.monotonic(), time.time())
             runtime.import_actuator.command(9_000, time.monotonic())
             runtime.communication_unavailable()
+            runtime.last_meter_monotonic = None
+            client.link_up = False
             messages = runtime.shutdown()
             self.assertEqual(client.raw, 90)
-            self.assertIn("deferred", messages[0])
+            # The hub looks for these words to report the limit as not restored.
+            self.assertIn("baseline restoration failed", messages[0])
             self.assertFalse(ControllerJournal(path).load()["clean_shutdown"])
 
     def test_accepted_write_lost_response_is_recovered_after_crash(self):
@@ -911,7 +952,7 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
         self.assertEqual(actuator.commanded_w, 16_000)
         self.assertEqual(client.writes, [])
 
-    def test_runtime_adopts_manual_limit_and_continues_optimising(self):
+    def test_runtime_adopts_manual_limit_and_never_raises_it(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "journal.json"
             client = FakeClient()
@@ -942,13 +983,17 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
             self.assertEqual(journal["baseline_import_raw"], 160)  # type: ignore[index]
             self.assertEqual(journal["last_commanded_import_raw"], 160)  # type: ignore[index]
 
-            continued = runtime.update(reading(-14, "Charging"), 12, sampled_at)
-            self.assertEqual(continued.action, ControlAction.INCREASING)
-            self.assertEqual(client.raw, 162)
-            self.assertEqual(client.writes, [102, 162])
+            # This used to be taken on to 16.2 kW, above the household's choice.
+            continued = runtime.update(reading(-15.9, "Charging"), 12, sampled_at)
+            self.assertEqual(continued.action, ControlAction.HOLDING)
+            low = replace(reading(-15.9, "Charging"), meter_voltage_v=215.5)
+            runtime.update(low, 18, sampled_at)
+            reduced = runtime.update(low, 24, sampled_at)
+            self.assertEqual(reduced.action, ControlAction.REDUCING)
+            self.assertEqual(client.writes, [102, 150])
             runtime.shutdown()
             self.assertEqual(client.raw, 160)
-            self.assertEqual(client.writes, [102, 162, 160])
+            self.assertEqual(client.writes, [102, 150, 160])
 
     def test_stream_sends_configuration_once_and_events_only_when_changed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1119,6 +1164,33 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
             journal.mark_clean(value, "stopped")
             self.assertTrue(journal.load()["clean_shutdown"])  # type: ignore[index]
 
+    def test_the_journal_gives_up_its_spare_blocks_on_a_full_disk(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal = ControllerJournal(Path(directory) / "journal.json")
+            value = journal.start("session", 140, 50, 100, 50, "start")
+            self.assertEqual(journal.spare_path.stat().st_size, journal.SPARE_BYTES)
+            write = journal._write
+
+            def full_until_the_spare_goes(record: dict[str, Any]) -> None:
+                if journal.spare_path.exists():
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                write(record)
+
+            with patch.object(journal, "_write", full_until_the_spare_goes):
+                journal.prepare_command(value, "import", 80)
+            self.assertEqual(journal.load()["pending_import_raw"], 80)  # type: ignore[index]
+            self.assertTrue(journal.spare_path.exists(), "nothing is left for the next one")
+
+    def test_a_record_that_cannot_be_written_leaves_no_pending_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal = ControllerJournal(Path(directory) / "journal.json")
+            value = journal.start("session", 140, 50, 100, 50, "start")
+            with patch.object(journal, "_write", side_effect=OSError(errno.EIO, "bad disk")):
+                with self.assertRaisesRegex(JournalError, "bad disk"):
+                    journal.prepare_command(value, "import", 80)
+            self.assertNotIn("pending_import_raw", value)
+            self.assertNotIsInstance(JournalError(""), OSError)
+
     def test_unclean_idle_restart_restores_owned_import_limit(self):
         with tempfile.TemporaryDirectory() as directory:
             journal_path = Path(directory) / "journal.json"
@@ -1182,7 +1254,7 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
             self.assertIn("lifted", runtime.recovery_note or "")
             runtime.shutdown()
 
-    def test_a_reading_taken_at_shutdown_makes_telemetry_fresh(self):
+    def test_shutdown_asks_for_a_voltage_when_the_last_one_has_expired(self):
         with tempfile.TemporaryDirectory() as directory:
             client = FakeClient()
             client.raw = 140
@@ -1195,16 +1267,14 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
                 30,
             )
             runtime.update(reading(-2, "Charging"), time.monotonic(), time.time())
-            self.assertTrue(runtime.telemetry_fresh())
+            runtime.import_actuator.command(9_000, time.monotonic())
             # A poll cycle on a slow logger outlasts the 4 s freshness window.
             assert runtime.last_meter_monotonic is not None
             runtime.last_meter_monotonic -= 10
-            self.assertFalse(runtime.telemetry_fresh())
-            runtime.note_meter_reading(
-                replace(reading(-2, "Charging"), meter_sample_monotonic=time.monotonic())
-            )
-            self.assertTrue(runtime.telemetry_fresh())
-            runtime.shutdown()
+            messages = runtime.shutdown()
+            self.assertEqual(client.meter_reads, 1)
+            self.assertEqual(client.writes, [90, 140])
+            self.assertEqual(messages, ["import: captured baseline restored"])
 
     def test_ev_priority_changes_on_the_running_poller(self):
         with tempfile.TemporaryDirectory() as directory:

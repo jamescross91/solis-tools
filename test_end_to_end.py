@@ -597,6 +597,7 @@ class HypervoltPriorityTests(unittest.TestCase):
 
         bank = self._bank()
         bank[33251] = 2140  # 214.0 V: under the 215 V floor
+        bank[33264] = 0xC950  # -14.0 kW import: the cut counts from the import
         with tempfile.TemporaryDirectory() as directory:
             with FakeInverter(bank) as inverter, FakeHypervoltCloud() as hypervolt:
                 hypervolt.set_charging(True, true_milli_amps=32000)

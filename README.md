@@ -200,7 +200,9 @@ installation evidence. Ordinary house import remains in standby.
 The default working floor is `215.0 V + 1.5 V`, with a `0.75 V` deadband.
 Increases are cautious (200 W), reductions are faster (500 W or 1 kW near the
 boundary), and raw voltage at or below 215 V immediately requests a 2 kW
-reduction. The limit is clamped to 1–14 kW. A five-second dwell blocks further
+reduction. After such a cut the limit stays under control for up to 10 minutes
+and comes back in steps, even with the battery no longer charging, because it is
+usually the cut that stopped it. The limit is clamped to 1–14 kW. A five-second dwell blocks further
 increases after a command while raw-voltage emergency intervention remains
 available. Telemetry older than four seconds cannot cause an increase; after
 communications loss, three fresh samples are required before optimisation
@@ -236,7 +238,11 @@ its inverter and baseline have been checked and the file migrated or archived;
 never discard an unresolved recovery record merely to enable control.
 
 Every write first durably records a pending command. Lost replies are reconciled
-against the old and intended values before another write is allowed. After an
+against the old and intended values before another write is allowed; any other
+value was set by the household and stands. A limit left reduced by an unclean
+stop is returned once the voltage is clear, in steps if it was cut for the
+voltage, and even if `--maximum-import-kw` or `--maximum-export-kw` has been
+lowered below it since. After an
 unclean restart during charging, the recovered baseline caps further increases
 for two minutes; after that the configured maximum applies again.
 Each import-control session starts with a demand ceiling from its first measured
@@ -271,15 +277,20 @@ the cost of a larger possible jump; export below the 0.5 kW activation
 threshold is not regulated.
 
 The controller checks the active typed limit for changes made in the Solis app.
-A manual import or export adjustment is adopted as both the current value and
-the new restoration baseline, with a fresh settle period; optimisation then
-continues from that value. A final read immediately before every normal write
-prevents a just-made manual change being overwritten between periodic checks.
+A manual import or export adjustment is adopted as the current value, the new
+restoration baseline and the most the controller will set, with a fresh settle
+period. To give the controller its whole range back, set the limit to the
+configured maximum in the Solis app. A limit set outside the configured range
+suspends control of that direction, which resumes when it is back in range. A
+final read before every write, an emergency's included, prevents a just-made
+manual change being overwritten between periodic checks.
 Voltage age is measured from the start of the meter request using a monotonic
-clock. Shutdown takes one more meter reading if the last is older than the 4 s
-freshness window, since a slow data logger can take longer than that per poll.
-Shutdown with stale or recovering telemetry even then leaves the current limit
-and unclean journal intact for later fresh recovery rather than raising power.
+clock. When the voltage behind an increase, or a restore on the way out, has
+passed the 4 s freshness window, the meter is read once more just before the
+write, since a slow data logger can take longer than that per poll. An increase
+that is still refused is held and tried again, without dropping the connection.
+Shutdown without a fresh reading even then leaves the current limit and unclean
+journal intact for the next start to recover rather than raising power.
 
 Stopping the menu-bar poller is asynchronous and keeps draining its output. If
 it has not exited after 15 seconds, the app reports pending restoration and
@@ -368,7 +379,8 @@ If restoration is deferred, retain the journal and use the same endpoint and
 journal path on a later control-enabled run with fresh telemetry. Starting a
 read-only poller does not recover an unfinished control session. A pending write
 is reconciled only if the live register matches its previous or intended value;
-unexpected values or invalid journals require investigation rather than deletion.
+any other value is taken as the household's own and left in force. Invalid
+journals require investigation rather than deletion.
 
 Legacy unscoped journals cannot establish which inverter they belong to. Before
 archiving one, independently verify that its recorded baseline is restored on

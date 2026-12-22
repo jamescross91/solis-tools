@@ -14,6 +14,39 @@ versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A limit the controller has changed always goes back to the household's own,
+  or the monitor says that it has not. It could be left reduced for good after
+  a sample that arrived a little late, an emergency on the other limit, one
+  failed read after an unclean stop, a restart while charging, or a configured
+  maximum lowered below it, and in the last case the monitor would not start
+  again. The rules are in `docs/architecture.md`, "Who owns a limit".
+- Voltage control works on a data logger that takes up to almost 4 s to answer.
+  From about 1.4 s a reply every increase, and from 2.1 s every reduction, was
+  refused as too old and handled as a lost connection, so the only Modbus
+  session was dropped again and again and a low voltage was never answered.
+  The meter is now read again just before an increase, an accepted reduction is
+  always sent, and a refused write is held rather than dropping the session.
+- A limit set in the Solis app is never overwritten or exceeded. An emergency
+  cut was counted from the last known limit without looking, so it could raise
+  a lower one; a limit lowered during charging was trimmed on down to 1 kW; and
+  the controller climbed above the chosen value. It is now the most the
+  controller will set until it is changed again, restarts included. Set it to
+  the configured maximum to give the controller its whole range back.
+- A limit set outside the configured range suspends control of that direction,
+  with the reason, until it is back in range. It used to stop the monitor. So
+  did a change made during an unconfirmed write, which also kept it from
+  starting again.
+- An emergency cut at low voltage brings the battery's charging back in steps.
+  The cut stopped the charging, that read as the end of it, and the full limit
+  came straight back: the supply dropped under its minimum about every 20
+  seconds. A restore also waits for the voltage to be clear.
+- An emergency cut counts from the power being imported, not from the limit, so
+  the first one already helps when the limit is well above the import.
+- A value the inverter will not take in full is no longer a lost connection.
+- With no room on the disk for the recovery journal the limits are held where
+  they are and the stream says why, instead of the connection being dropped on
+  every poll. A small `.spare` file beside the journal keeps cuts possible, and
+  the household's limit is handed back even without a record.
 - The import ceiling rises again while import is pinned at it. Import the
   controller had released by raising the ceiling was discounted from demand,
   and over a charge that discount grew to the whole headroom, so the ceiling

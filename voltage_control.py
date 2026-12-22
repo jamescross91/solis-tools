@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import fcntl
 import hashlib
 import json
 import math
 import os
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -380,6 +382,11 @@ class OperatingStateDetector:
         # Set by the controller for each sample: the export limit is below the
         # captured baseline, so any lack of export is our own doing.
         self.export_curtailed = False
+        # The same for import, after a cut made for the voltage.
+        self.import_curtailed = False
+        # Directions the runtime will not touch, because the household set a
+        # limit outside the configured range.
+        self.blocked_modes: frozenset[str] = frozenset()
 
     def reset(self) -> None:
         self.mode = None
@@ -387,9 +394,11 @@ class OperatingStateDetector:
         self.candidate_since = None
         self.inactive_since = None
 
-    def _candidate(self, sample: GridTelemetrySample) -> str | None:
-        importing = (
+    def importing(self, sample: GridTelemetrySample) -> bool:
+        """Whether an import this controller can do something about is flowing."""
+        return (
             self.configuration.import_enabled
+            and "import" not in self.blocked_modes
             and sample.grid_kw * -1_000 >= self.configuration.import_activation_w
             # A charging EV is, like a charging battery, an import driver this
             # controller can actually do something about (trim its current) —
@@ -402,27 +411,45 @@ class OperatingStateDetector:
                 or (self.configuration.hypervolt_enabled and sample.ev_charging)
             )
         )
-        # A curtailed export limit stays under control even with no export
-        # flowing. Cutting the limit to zero stops the flow, and reading that
-        # as "export has ended" used to restore the full baseline in one write,
-        # which put the voltage straight back over the limit every few seconds.
-        exporting = (
+
+    def _candidate(self, sample: GridTelemetrySample) -> str | None:
+        if self.importing(sample):
+            return "import"
+        # A curtailed limit stays under control even with nothing flowing.
+        # Cutting the limit stops the flow, and reading that as "it has ended"
+        # used to restore the full baseline in one write, which put the voltage
+        # straight back over the limit every few seconds. A flow that really is
+        # there always comes first, so a held import limit can never hide an
+        # export that needs regulating.
+        if (
             self.configuration.export_enabled
             and self.configuration.export_control_validated
+            and "export" not in self.blocked_modes
             and (
                 sample.grid_kw * 1_000 >= self.configuration.export_activation_w
                 or self.export_curtailed
             )
-        )
-        if importing:
-            return "import"
-        if exporting:
+        ):
             return "export"
+        if (
+            self.import_curtailed
+            and self.configuration.import_enabled
+            and "import" not in self.blocked_modes
+        ):
+            return "import"
         return None
 
     def update(self, sample: GridTelemetrySample) -> str | None:
         candidate = self._candidate(sample)
         now = sample.monotonic_s
+        if self.mode == "import" and self.import_curtailed and candidate == "export":
+            # Nothing is importing; the mode only held a cut limit. Waiting out
+            # the deactivation delay would leave a real export unregulated.
+            self.mode = None
+            self.inactive_since = None
+        if self.mode in self.blocked_modes:
+            self.mode = None
+            self.inactive_since = None
         if self.mode is not None:
             if candidate == self.mode:
                 self.inactive_since = None
@@ -476,6 +503,7 @@ class DynamicVoltageController:
     # How long export stays under control after a voltage-driven cut with
     # nothing exporting, before the captured baseline may be restored.
     export_cut_hold_s = 600.0
+    import_cut_hold_s = 600.0
 
     def __init__(self, configuration: DynamicVoltageConfiguration):
         configuration.validate()
@@ -505,9 +533,15 @@ class DynamicVoltageController:
         self.import_manual_bias_w = 0
         self.import_lower_ceiling_candidate_w: int | None = None
         self.import_lower_ceiling_since: float | None = None
+        self.import_cut_at: float | None = None
+        self.import_emergency_at: float | None = None
         self.export_cut_at: float | None = None
         self.export_ceiling_ready = False
         self.export_lower_since: float | None = None
+        # The most either limit may be raised to. The runtime lowers these to a
+        # limit the household has set and while a conservative hold applies.
+        self.import_maximum_w = configuration.maximum_import_w
+        self.export_maximum_w = configuration.effective_maximum_export_w
         # The band the last evaluated sample was held to, for the stream.
         self.voltage_bounds_v = (configuration.minimum_voltage_v, configuration.maximum_voltage_v)
 
@@ -519,8 +553,25 @@ class DynamicVoltageController:
         self.import_lower_ceiling_candidate_w = None
         self.import_lower_ceiling_since = None
 
+    def note_recovered_cut(self, mode: str, now: float) -> None:
+        """A limit an earlier run left reduced. Why it was reduced is not
+        recorded, so assume the voltage and return it in steps."""
+        if mode == "import":
+            self.import_cut_at = now
+        else:
+            self.export_cut_at = now
+
+    def holds_cut(self, mode: str, now: float) -> bool:
+        """Whether a cut made for the voltage is recent enough that the limit
+        must come back in steps rather than in one write."""
+        cut_at, hold_s = (
+            (self.import_cut_at, self.import_cut_hold_s)
+            if mode == "import"
+            else (self.export_cut_at, self.export_cut_hold_s)
+        )
+        return cut_at is not None and now - cut_at < hold_s
+
     def _reset_export_tracking(self) -> None:
-        self.export_cut_at = None
         self.export_ceiling_ready = False
         self.export_lower_since = None
 
@@ -550,6 +601,15 @@ class DynamicVoltageController:
             min(c.maximum_voltage_v, c.ev_maximum_voltage_v),
         )
 
+    def emergency_mode(self, sample: GridTelemetrySample) -> str | None:
+        """The direction whose limit this sample calls to be cut at once."""
+        minimum_v, maximum_v = self._voltage_bounds(sample)
+        if sample.raw_voltage_v <= minimum_v and self.detector.importing(sample):
+            return "import"
+        if sample.raw_voltage_v >= maximum_v and self.detector._candidate(sample) == "export":
+            return "export"
+        return None
+
     def adopt_external_limit(
         self,
         mode: str,
@@ -563,13 +623,19 @@ class DynamicVoltageController:
         if mode == "import":
             measured_import_w = max(0, round(-sample.grid_kw * 1_000))
             self.import_controlled_demand_w = 0
-            self.import_manual_bias_w = limit_w - (
-                measured_import_w + self.configuration.import_headroom_w
+            # Only ever extra room. A limit lowered while the import was still
+            # high once gave a negative bias, and as the import followed the new
+            # limit down that trimmed the household's own value to the floor.
+            self.import_manual_bias_w = max(
+                0, limit_w - (measured_import_w + self.configuration.import_headroom_w)
             )
+            self.import_maximum_w = min(self.import_maximum_w, limit_w)
             self.import_demand_ceiling_w = limit_w
             self.import_activation_peak_w = measured_import_w
             self.import_lower_ceiling_candidate_w = None
             self.import_lower_ceiling_since = None
+        else:
+            self.export_maximum_w = min(self.export_maximum_w, limit_w)
         self.decision = self._hold(
             mode,
             limit_w,
@@ -672,35 +738,45 @@ class DynamicVoltageController:
         current_import_w: int,
         current_export_w: int,
         export_baseline_w: int | None = None,
+        import_baseline_w: int | None = None,
     ) -> ControlDecision:
-        """`export_baseline_w` is the limit the export actuator restores when
-        control releases; below it, export is held under control and ramps
-        back up in normal increase steps instead of being released."""
+        """The baselines are the limits the actuators restore when control
+        releases; below one, after a cut made for the voltage, that direction is
+        held under control and ramps back up in normal increase steps instead of
+        being released."""
         configuration = self.configuration
         if not configuration.enabled:
             return self.decision
-        if export_baseline_w is None or self.export_cut_at is None:
-            self.detector.export_curtailed = False
-        else:
-            release_w = min(export_baseline_w, configuration.effective_maximum_export_w)
-            self.detector.export_curtailed = (
-                current_export_w < release_w
-                and sample.monotonic_s - self.export_cut_at < self.export_cut_hold_s
-            )
+        now = sample.monotonic_s
+        if export_baseline_w is not None and current_export_w >= min(
+            export_baseline_w, self.export_maximum_w
+        ):
+            self.export_cut_at = None
+        if import_baseline_w is not None and current_import_w >= min(
+            import_baseline_w, self.import_maximum_w
+        ):
+            self.import_cut_at = None
+        self.detector.export_curtailed = export_baseline_w is not None and self.holds_cut(
+            "export", now
+        )
+        self.detector.import_curtailed = import_baseline_w is not None and self.holds_cut(
+            "import", now
+        )
         if sample.age_s > configuration.stale_age_s:
             return self.communication_unavailable()
 
         filtered = self.filter.update(sample.raw_voltage_v, sample.monotonic_s)
         self._update_sensitivity(sample)
         immediate_mode = self.detector._candidate(sample)
+        importing = self.detector.importing(sample)
         minimum_voltage_v, maximum_voltage_v = self._voltage_bounds(sample)
         self.voltage_bounds_v = (minimum_voltage_v, maximum_voltage_v)
-        if immediate_mode == "import" and self.import_demand_ceiling_w is None:
+        if importing and self.import_demand_ceiling_w is None:
             self.import_activation_peak_w = max(
                 self.import_activation_peak_w,
                 max(0, round(-sample.grid_kw * 1_000)),
             )
-        if immediate_mode == "import" and sample.raw_voltage_v <= minimum_voltage_v:
+        if importing and sample.raw_voltage_v <= minimum_voltage_v:
             self.decision = self._evaluate_import(sample, filtered, current_import_w)
             return self.decision
         if immediate_mode == "export" and sample.raw_voltage_v >= maximum_voltage_v:
@@ -765,12 +841,47 @@ class DynamicVoltageController:
 
         if mode == "import":
             self._reset_export_tracking()
-            decision = self._evaluate_import(sample, filtered, current_import_w)
+            if importing:
+                decision = self._evaluate_import(sample, filtered, current_import_w)
+            else:
+                self._reset_import_demand_tracking()
+                decision = self._return_cut_import(sample, filtered, current_import_w)
         else:
             self._reset_import_demand_tracking()
             decision = self._evaluate_export(sample, filtered, current_export_w)
         self.decision = decision
         return decision
+
+    def _return_cut_import(
+        self, sample: GridTelemetrySample, filtered: float, current_w: int
+    ) -> ControlDecision:
+        """Raise a cut import limit in steps while nothing is importing.
+
+        Usually nothing is importing because of the cut, so the demand says
+        nothing about how much the site wants, and it is not cut any further:
+        the limit is not what is holding the voltage down.
+        """
+        c = self.configuration
+        clear_v = self._voltage_bounds(sample)[0] + c.safety_margin_v + c.deadband_v
+        waiting = None
+        if min(filtered, sample.raw_voltage_v) <= clear_v:
+            waiting = "import limit stays reduced until the voltage recovers"
+        elif sample.age_s > c.fresh_age_s:
+            waiting = "telemetry is not fresh enough to increase"
+        elif sample.monotonic_s < self.settle_until:
+            waiting = "waiting for the previous change to settle"
+        if waiting is not None:
+            return self._hold("import", current_w, sample, filtered, waiting)
+        return replace(
+            self._normal_decision(
+                "import",
+                min(self.import_maximum_w, current_w + self._increase_step(filtered - clear_v)),
+                sample,
+                filtered,
+                ControlAction.INCREASING,
+            ),
+            reason="returning the import limit in steps after a voltage cut",
+        )
 
     def _evaluate_import(
         self, sample: GridTelemetrySample, filtered: float, current_w: int
@@ -790,7 +901,7 @@ class DynamicVoltageController:
         measured_ceiling_w = max(
             c.minimum_import_w,
             min(
-                c.maximum_import_w,
+                self.import_maximum_w,
                 round(measured_import_w - self.import_controlled_demand_w)
                 + c.import_headroom_w
                 + self.import_manual_bias_w,
@@ -800,7 +911,7 @@ class DynamicVoltageController:
             self.import_demand_ceiling_w = max(
                 c.minimum_import_w,
                 min(
-                    c.maximum_import_w,
+                    self.import_maximum_w,
                     self.import_activation_peak_w + c.import_headroom_w,
                 ),
             )
@@ -837,9 +948,25 @@ class DynamicVoltageController:
             else:
                 self.import_lower_ceiling_candidate_w = None
                 self.import_lower_ceiling_since = None
-        demand_ceiling_w = self.import_demand_ceiling_w
+        demand_ceiling_w = min(self.import_demand_ceiling_w, self.import_maximum_w)
         if sample.raw_voltage_v <= minimum_voltage_v:
-            desired = max(c.minimum_import_w, current_w - c.emergency_reduction_w)
+            # What is really being imported, not what the limit would allow: a
+            # limit well above the import can be cut several times over without
+            # moving the voltage. While the inverter is still following the last
+            # cut the measurement is on its way down, so counting from it again
+            # would drive the limit to the floor; the limit itself is used then.
+            responding = (
+                self.import_emergency_at is not None
+                and sample.monotonic_s - self.import_emergency_at < c.settle_time_s
+            )
+            base_w = current_w if responding else min(current_w, measured_import_w)
+            if not responding:
+                self.import_emergency_at = sample.monotonic_s
+            self.import_cut_at = sample.monotonic_s
+            desired = min(
+                current_w,
+                max(c.minimum_import_w, base_w - c.emergency_reduction_w),
+            )
             return ControlDecision(
                 VoltageControlState.EMERGENCY_LOW_VOLTAGE,
                 ControlAction.EMERGENCY,
@@ -856,7 +983,8 @@ class DynamicVoltageController:
                 if sample.raw_voltage_v <= minimum_voltage_v + c.deadband_v
                 else c.reduction_step_w
             )
-            desired = max(c.minimum_import_w, current_w - reduction)
+            self.import_cut_at = sample.monotonic_s
+            desired = min(current_w, max(c.minimum_import_w, current_w - reduction))
             return self._normal_decision(
                 "import", desired, sample, filtered, ControlAction.REDUCING
             )
@@ -916,7 +1044,7 @@ class DynamicVoltageController:
         # house absorbs part of the generation, so the limit is routinely far
         # above the export and cutting it by a step then changes nothing.
         measured_export_w = max(0, round(sample.grid_kw * 1_000))
-        ceiling_w = min(c.effective_maximum_export_w, measured_export_w + c.export_headroom_w)
+        ceiling_w = min(self.export_maximum_w, measured_export_w + c.export_headroom_w)
         if sample.raw_voltage_v >= maximum_voltage_v:
             self.export_cut_at = sample.monotonic_s
             self.export_lower_since = None
@@ -998,7 +1126,7 @@ class DynamicVoltageController:
                 )
             headroom = (export_target_v - c.deadband_v) - filtered
             desired = min(
-                c.effective_maximum_export_w,
+                self.export_maximum_w,
                 current_w + self._increase_step(headroom),
             )
             if desired == current_w:
@@ -1136,8 +1264,22 @@ def allocate_import_step(
     return round(battery_result), round(ev_result)
 
 
+class JournalError(Exception):
+    """The recovery record could not be read from or written to its disk.
+
+    Deliberately not an OSError: a full disk used to be handled as a lost
+    connection to the inverter, which dropped a healthy session on every poll
+    and hid the real cause.
+    """
+
+
 class ControllerJournal:
     """Small crash-recovery record; it contains configuration state, not telemetry."""
+
+    # Blocks kept back on the journal's disk. Every limit change needs a journal
+    # record first, so without them a disk filled by anything else would stop
+    # the voltage being protected.
+    SPARE_BYTES = 8_192
 
     def __init__(self, path: Path, device_identity: str | None = None):
         self.path = path
@@ -1166,11 +1308,32 @@ class ControllerJournal:
             value = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return None
+        except OSError as exc:
+            raise JournalError(f"the recovery journal cannot be read: {exc}") from exc
         if not isinstance(value, dict) or value.get("device_identity") != self.device_identity:
             raise ValueError("control journal identity is missing or does not match this inverter")
         return value
 
+    @property
+    def spare_path(self) -> Path:
+        return self.path.with_suffix(self.path.suffix + ".spare")
+
     def write(self, value: dict[str, Any]) -> None:
+        try:
+            try:
+                self._write(value)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOSPC, errno.EDQUOT) or not self.spare_path.exists():
+                    raise
+                # Give the kept blocks up to this record. Replacing the journal
+                # frees as many again, so the spare can usually be put back.
+                self.spare_path.unlink()
+                self._write(value)
+        except OSError as exc:
+            raise JournalError(f"the recovery journal cannot be written: {exc}") from exc
+        self._reserve()
+
+    def _write(self, value: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         temporary = self.path.with_suffix(self.path.suffix + ".tmp")
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -1185,6 +1348,23 @@ class ControllerJournal:
         finally:
             os.close(descriptor)
 
+    def _reserve(self) -> None:
+        if self.spare_path.exists():
+            return
+        try:
+            descriptor = os.open(self.spare_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                written = os.write(descriptor, os.urandom(self.SPARE_BYTES))
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            if written < self.SPARE_BYTES:
+                self.spare_path.unlink()
+        except OSError:
+            # Only a reserve: the journal itself has just been written.
+            with contextlib.suppress(OSError):
+                self.spare_path.unlink()
+
     def start(
         self,
         session_id: str,
@@ -1193,6 +1373,7 @@ class ControllerJournal:
         last_import_raw: int,
         last_export_raw: int,
         timestamp: str,
+        **extra: Any,
     ) -> dict[str, Any]:
         value: dict[str, Any] = {
             "device_identity": self.device_identity,
@@ -1205,6 +1386,7 @@ class ControllerJournal:
             "import_control_was_active": False,
             "export_control_was_active": False,
             "timestamp": timestamp,
+            **extra,
         }
         self.write(value)
         return value
@@ -1220,13 +1402,23 @@ class ControllerJournal:
         value.pop(f"pending_{mode}_raw", None)
         value[f"baseline_{mode}_raw"] = raw
         value[f"last_commanded_{mode}_raw"] = raw
+        value[f"household_{mode}_raw"] = raw
         value["timestamp"] = timestamp
         self.write(value)
 
-    def prepare_command(self, value: dict[str, Any], mode: str, raw: int) -> None:
-        value[f"pending_{mode}_raw"] = raw
-        value["clean_shutdown"] = False
-        self.write(value)
+    def prepare_command(
+        self, value: dict[str, Any], mode: str, raw: int, voltage_cut: bool = False
+    ) -> None:
+        """Record a write that is about to be sent. `value` changes only once
+        the record is on disk, because without one nothing is sent."""
+        record = {
+            **value,
+            f"pending_{mode}_raw": raw,
+            f"{mode}_voltage_cut": voltage_cut,
+            "clean_shutdown": False,
+        }
+        self.write(record)
+        value.update(record)
 
     def mark_clean(self, value: dict[str, Any], timestamp: str) -> None:
         value["clean_shutdown"] = True

@@ -52,6 +52,7 @@ from voltage_control import (
     DynamicVoltageController,
     ExportControlValidation,
     GridTelemetrySample,
+    JournalError,
     VoltageControlState,
     allocate_import_step,
     configuration_dict,
@@ -289,6 +290,30 @@ class RecordingError(OSError):
     """A local recording file could not be opened, read or written."""
 
 
+class WriteDeferred(Exception):
+    """A limit was not written because it was not safe to write it yet.
+
+    Deliberately neither a ConnectionError nor an OSError: the link is fine. It
+    used to be raised as a lost connection, so on a data logger that takes 1.4 s
+    to answer every refused increase dropped the only Modbus session, and a
+    logger that then refuses a new one leaves the voltage unprotected.
+    """
+
+
+class WriteNotTaken(WriteDeferred):
+    """The inverter acknowledged a write and kept its old value."""
+
+
+class VoltageMoved(WriteDeferred):
+    """The voltage read just before a raise no longer allows it."""
+
+    def __init__(self, volts: float, grid_kw: float, sampled_at: float):
+        super().__init__(f"increase deferred: the voltage has moved to {volts:g} V")
+        self.volts = volts
+        self.grid_kw = grid_kw
+        self.sampled_at = sampled_at
+
+
 class ModbusResponseError(ConnectionError):
     """The device answered a read with an exception response or a short frame.
 
@@ -395,7 +420,9 @@ class SolisClient:
             device_id=self.slave,
         )
         if response.isError():
-            raise ConnectionError(f"Modbus error reading holding register {address}: {response}")
+            raise ModbusResponseError(
+                f"Modbus error reading holding register {address}: {response}"
+            )
         registers = response.registers
         if len(registers) != count:
             raise ConnectionError(
@@ -476,6 +503,30 @@ class SolisClient:
         )
         if response.isError():
             raise ConnectionError(f"Modbus error writing holding register {address}: {response}")
+
+    def read_grid_meter(self) -> tuple[float | None, float, float]:
+        """The meter voltage, the grid power in kW (positive when exporting) and
+        when they were asked for, in one round trip.
+
+        For the last check before a limit is raised. The voltage is None when
+        the register is missing or its value is not a plausible one.
+        """
+        if not self._meter_register_available():
+            return None, 0.0, time.monotonic()
+        sampled_at = time.monotonic()
+        grid = self._input_registers(self.GRID_METER_SPANS)
+        voltage = grid[33251] / 10
+        return (
+            voltage if 100 <= voltage <= 300 else None,
+            self._signed_32(grid[33263], grid[33264]) / 1000,
+            sampled_at,
+        )
+
+    def limit_retries(self, retries: int) -> None:
+        """Answer sooner on a dead link; for shutdown, which others wait on."""
+        transaction: Any = getattr(self.client, "transaction", None)
+        if transaction is not None and hasattr(transaction, "retries"):
+            transaction.retries = min(transaction.retries, retries)
 
     def read_peak_shaving_limit_raw(self) -> int:
         return self._holding_registers(43488)[0]
@@ -655,17 +706,24 @@ class SolisClient:
 
 
 class _LimitActuator:
-    """Shared mechanics for typed, whitelisted actuator implementations."""
+    """Shared mechanics for typed, whitelisted actuator implementations.
+
+    Three raw values say who owns the limit. `baseline_raw` is the household's
+    own, the one to hand back. `last_commanded_raw` is what the register held
+    when this program last wrote or read it. `out_of_range_raw` is a limit the
+    household has set outside the configured range, which is left alone.
+    """
 
     address: int
     resolution_w = 100
+    accepted_bound_s = 300.0
 
     def __init__(self, minimum_w: int, maximum_w: int, minimum_write_interval_s: float):
         self.minimum_w = minimum_w
+        self.configured_maximum_w = maximum_w
+        # Lowered for a while after an unclean restart; see CONSERVATIVE_HOLD_S.
         self.maximum_w = maximum_w
         self.minimum_write_interval_s = minimum_write_interval_s
-        self.baseline_raw: int | None = None
-        self.last_commanded_raw: int | None = None
         self.last_requested_raw: int | None = None
         self.last_write_monotonic: float | None = None
         self.last_write_at: str | None = None
@@ -674,8 +732,38 @@ class _LimitActuator:
         self.total_write_count = 0
         self.before_write: Callable[[int], None] | None = None
         self.after_write: Callable[[int], None] | None = None
+        self.forget()
+
+    def forget(self) -> None:
+        """Start again from a register nothing is known about."""
+        self.maximum_w = self.configured_maximum_w
+        self.baseline_raw: int | None = None
+        self.last_commanded_raw: int | None = None
         self.uncertain_raw: int | None = None
+        self.out_of_range_raw: int | None = None
+        # The limit the household last set while this program was running.
+        self.household_raw: int | None = None
+        # What the inverter settled for when it would not take a value in full,
+        # believed for a while so that it is not asked again on every cycle.
+        self.accepted_minimum_raw = 0
+        self.accepted_maximum_raw = 0xFFFF
+        self.accepted_until = -math.inf
         self.pending_external_change: tuple[int, int] | None = None
+        self.last_checked_at: float | None = None
+
+    @property
+    def ceiling_w(self) -> int:
+        """The most this program may set: never above the household's own limit."""
+        if self.household_raw is None:
+            return self.maximum_w
+        return min(self.maximum_w, self.household_raw * self.resolution_w)
+
+    @property
+    def outstanding(self) -> bool:
+        """Whether this program has, or may have, a changed limit to hand back."""
+        if self.out_of_range_raw is not None:
+            return False
+        return self.uncertain_raw is not None or self.last_commanded_raw != self.baseline_raw
 
     def _verified_write(self, raw: int, now: float) -> None:
         if self.before_write:
@@ -685,23 +773,31 @@ class _LimitActuator:
         self.write_times.append(now)
         self.total_write_count += 1
         self._write(raw)
-        if self._read() != raw:
-            raise ConnectionError(f"write verification failed: requested {raw}")
-        if self.after_write:
-            self.after_write(raw)
-        self.last_commanded_raw = raw
-        self.uncertain_raw = None
-
-    def _reconcile(self) -> None:
-        if self.uncertain_raw is None:
-            return
         current = self._read()
-        if current not in (self.last_commanded_raw, self.uncertain_raw):
-            raise ConnectionError("external modification during uncertain write; control suspended")
+        previous = self.last_commanded_raw or 0
+        if not min(previous, raw) <= current <= max(previous, raw):
+            raise ConnectionError(f"write verification failed: requested {raw}")
+        if current != raw:
+            # The inverter stopped short, at a bound of its own. Treating that
+            # as a failed write dropped the connection on every attempt, and
+            # then took the inverter's bound for a change by the household.
+            self.accepted_until = now + self.accepted_bound_s
+            if raw > previous:
+                self.accepted_maximum_raw = current
+            elif current != previous:
+                self.accepted_minimum_raw = current
         if self.after_write:
             self.after_write(current)
         self.last_commanded_raw = current
         self.uncertain_raw = None
+        if current == previous:
+            raise WriteNotTaken(
+                f"the inverter kept {current * self.resolution_w} W when asked for "
+                f"{raw * self.resolution_w} W"
+            )
+        self.last_write_at = datetime.now().astimezone().isoformat(timespec="seconds")
+        self.last_error = None
+        self._trim_write_times(now)
 
     def _read(self) -> int:
         raise NotImplementedError
@@ -709,24 +805,40 @@ class _LimitActuator:
     def _write(self, value: int) -> None:
         raise NotImplementedError
 
-    def capture(self, baseline_raw: int | None = None) -> int:
+    def capture(self) -> int:
+        """Take the register's present value as the household's own limit."""
         current = self._read()
-        self.baseline_raw = current if baseline_raw is None else baseline_raw
+        self.baseline_raw = current
         self.last_commanded_raw = current
         return current
 
     def synchronise_external(self, now: float) -> tuple[int, int] | None:
-        self._reconcile()
+        """Read the register, settle an uncertain write, and adopt a limit the
+        household has set. A value matching neither side of an uncertain write
+        is the household's too: it used to suspend control for good."""
         current = self._read()
+        self.last_checked_at = now
         previous = self.last_commanded_raw
-        if previous is None or current == previous:
+        uncertain, self.uncertain_raw = self.uncertain_raw, None
+        if previous is None or current == self.out_of_range_raw:
             return None
-        current_w = current * self.resolution_w
-        if not self.minimum_w <= current_w <= self.maximum_w:
-            raise ValueError(f"external limit {current_w} W is outside configured bounds")
+        if current == previous or current == uncertain:
+            self.out_of_range_raw = None
+            if uncertain is not None and self.after_write:
+                self.after_write(current)
+            self.last_commanded_raw = current
+            return None
+        if not self.minimum_w <= current * self.resolution_w <= self.configured_maximum_w:
+            self.out_of_range_raw = current
+            return None
+        self.out_of_range_raw = None
         self.baseline_raw = current
         self.last_commanded_raw = current
         self.last_requested_raw = current
+        self.household_raw = current
+        # A conservative maximum came from the baseline this one replaces.
+        self.maximum_w = self.configured_maximum_w
+        self.accepted_minimum_raw, self.accepted_maximum_raw = 0, 0xFFFF
         # Give a manual change the same dwell as a controller write so the next
         # optimisation step cannot immediately undo it.
         self.last_write_monotonic = now
@@ -742,15 +854,31 @@ class _LimitActuator:
     def commanded_w(self) -> int:
         return (self.last_commanded_raw or 0) * self.resolution_w
 
+    @property
+    def out_of_range_message(self) -> str:
+        return (
+            f"{(self.out_of_range_raw or 0) * self.resolution_w} W is outside the configured "
+            f"{self.minimum_w}-{self.configured_maximum_w} W"
+        )
+
     def command(self, watts: int, now: float, *, emergency: bool = False) -> tuple[bool, str]:
-        self._reconcile()
+        """Move the limit. An emergency skips the ownership read, which the
+        caller has already made, so nothing delays the cut."""
         lower = math.ceil(self.minimum_w / self.resolution_w)
-        upper = self.maximum_w // self.resolution_w
+        upper = self.ceiling_w // self.resolution_w
         if lower > upper:
             raise ValueError("no representable register value within actuator bounds")
         raw = min(upper, max(lower, round(watts / self.resolution_w)))
+        if now >= self.accepted_until:
+            self.accepted_minimum_raw, self.accepted_maximum_raw = 0, 0xFFFF
+        raw = min(self.accepted_maximum_raw, max(self.accepted_minimum_raw, raw))
         self.last_requested_raw = raw
-        if raw == self.last_commanded_raw:
+        checked = emergency
+        if self.uncertain_raw is not None and not emergency:
+            checked = True
+            if self.synchronise_external(now) is not None:
+                return False, "manual limit change adopted"
+        if raw == self.last_commanded_raw and self.uncertain_raw is None:
             return False, "unchanged command suppressed"
         if (
             not emergency
@@ -758,34 +886,31 @@ class _LimitActuator:
             and now - self.last_write_monotonic < self.minimum_write_interval_s
         ):
             return False, "write-rate guard active"
-        if not emergency and self.synchronise_external(now) is not None:
+        if not checked and self.synchronise_external(now) is not None:
             return False, "manual limit change adopted"
+        if self.out_of_range_raw is not None:
+            return False, f"left alone: the live limit of {self.out_of_range_message}"
         try:
             self._verified_write(raw, now)
         except Exception as exc:
             self.last_error = str(exc)
             raise
-        self.last_commanded_raw = raw
-        self.last_write_monotonic = now
-        self.last_write_at = datetime.now().astimezone().isoformat(timespec="seconds")
-        self.last_error = None
-        self._trim_write_times(now)
         return True, "write acknowledged"
 
     def restore(self, now: float) -> tuple[bool, str]:
-        self._reconcile()
+        """Hand the baseline back, whatever the configured maximum: it is the
+        household's own limit, and refusing it left the reduced one for good."""
         if self.baseline_raw is None or self.last_commanded_raw is None:
             return False, "no captured baseline"
-        current = self._read()
-        if current != self.last_commanded_raw:
+        if self.synchronise_external(now) is not None or self.out_of_range_raw is not None:
             return False, "external modification detected; baseline not restored"
-        if current == self.baseline_raw:
+        if self.last_commanded_raw == self.baseline_raw:
             return False, "baseline already present"
-        self._verified_write(self.baseline_raw, now)
-        self.last_commanded_raw = self.baseline_raw
-        self.last_write_monotonic = now
-        self.last_write_at = datetime.now().astimezone().isoformat(timespec="seconds")
-        self._trim_write_times(now)
+        try:
+            self._verified_write(self.baseline_raw, now)
+        except Exception as exc:
+            self.last_error = str(exc)
+            raise
         return True, "captured baseline restored"
 
     def _trim_write_times(self, now: float) -> None:
@@ -1224,7 +1349,23 @@ class VoltageHistoryStore:
 
 
 class VoltageControlRuntime:
-    """Own controller, actuators, journal and event/history side effects."""
+    """Own controller, actuators, journal and event/history side effects.
+
+    The rules for who may move a limit, and when, are written out in
+    docs/architecture.md under "Who owns a limit". In short, for each direction
+    on its own:
+
+    - A limit is ours to hand back while its register holds something other than
+      the captured baseline because of us (`_LimitActuator.outstanding`). That
+      stays true until the baseline is back or the household sets a new limit,
+      whatever else fails in between.
+    - Every write is preceded by a read of the register, so a limit the
+      household has set is adopted, never overwritten, and never exceeded.
+    - A cut is judged on the sample that asked for it and then always sent. A
+      raise needs a voltage no older than `fresh_age_s` that is still clear.
+    - A write refused by these rules (WriteDeferred) or by the journal
+      (JournalError) is held and tried again. It is never a lost connection.
+    """
 
     def __init__(
         self,
@@ -1237,6 +1378,7 @@ class VoltageControlRuntime:
         hypervolt_actuator: HypervoltCurrentActuator | None = None,
         octopus_monitor: OctopusScheduleMonitor | None = None,
     ):
+        self.client = client
         self.configuration = configuration
         self.hypervolt_actuator = hypervolt_actuator
         self.octopus_monitor = octopus_monitor
@@ -1280,16 +1422,30 @@ class VoltageControlRuntime:
         self.recovery_note: str | None = None
         self.summary: dict[str, Any] = {}
         self.summary_updated_at = 0.0
-        self.active_mode: str | None = None
         self.last_meter_monotonic: float | None = None
-        self.last_external_check_monotonic = 0.0
-        # (actuator, configured maximum, earliest lift) while a conservative
-        # post-crash ceiling is in force.
-        self.conservative_holds: list[tuple[_LimitActuator, int, float]] = []
+        # The loop time of the update in progress, for hooks called by writes.
+        self.cycle_now = 0.0
+        # What a voltage read just before a raise has to satisfy: the "working"
+        # band, the "absolute" one, or neither on the way "out".
+        self.raise_rule = "working"
+        self.initialise_not_before = -math.inf
+        self.restore_not_before: dict[str, float] = {}
+        self.restore_waiting: dict[str, tuple[float, str]] = {}
+        # Directions whose limit an unclean earlier run left reduced.
+        self.recovering_modes: set[str] = set()
+        # Directions whose last read before a cut got no answer.
+        self.unreadable_modes: set[str] = set()
+        self.journal_error: str | None = None
+        self.journal_retry_at: float | None = None
+        # (actuator, earliest lift) while a conservative post-crash ceiling is
+        # in force.
+        self.conservative_holds: list[tuple[_LimitActuator, float]] = []
         self.events_revision = 0
         self.streamed_events_revision: int | None = None
 
     external_check_interval_s = 5.0
+    # How long a limit nobody is regulating waits for the full safety margin.
+    restore_patience_s = 600.0
 
     # States in which nothing is being regulated or restored, so a slower poll
     # loses nothing: the first sample showing controllable flow moves the
@@ -1311,8 +1467,18 @@ class VoltageControlRuntime:
         # during a window leaves the idle states on its first sample, and at
         # or over the ceiling that same sample is already an emergency.
         return (
-            self.active_mode is not None or self.controller.decision.state not in self.IDLE_STATES
+            any(actuator.outstanding for _, actuator in self._actuators())
+            or self.controller.decision.state not in self.IDLE_STATES
         )
+
+    def _actuators(self) -> tuple[tuple[str, _LimitActuator], ...]:
+        return (("import", self.import_actuator), ("export", self.export_actuator))
+
+    def _enabled(self, mode: str) -> bool:
+        c = self.configuration
+        if mode == "import":
+            return c.import_enabled
+        return c.export_enabled and c.export_control_validated
 
     def _charge_window(self) -> ChargeWindow | None:
         """The Octopus window covering now, rescanned only when the monitor
@@ -1330,16 +1496,6 @@ class VoltageControlRuntime:
             self.window_recheck_at = changes_at.timestamp() if changes_at else math.inf
             self.octopus_revision += 1
         return self.window_active
-
-    def telemetry_fresh(self) -> bool:
-        return self._fresh()
-
-    def note_meter_reading(self, reading: Reading) -> None:
-        """Record a meter reading taken outside the control loop, so shutdown
-        can judge freshness on it without making a control decision."""
-        if reading.meter_voltage_v is None or reading.meter_sample_monotonic is None:
-            return
-        self.last_meter_monotonic = reading.meter_sample_monotonic
 
     def set_ev_priority(self, priority: str) -> bool:
         """Change --ev-priority on the running poller; True if it changed.
@@ -1361,11 +1517,11 @@ class VoltageControlRuntime:
         if not self.conservative_holds or not self._fresh():
             return
         remaining = []
-        for actuator, configured_maximum_w, lift_at in self.conservative_holds:
+        for actuator, lift_at in self.conservative_holds:
             if now < lift_at:
-                remaining.append((actuator, configured_maximum_w, lift_at))
+                remaining.append((actuator, lift_at))
                 continue
-            actuator.maximum_w = configured_maximum_w
+            actuator.maximum_w = actuator.configured_maximum_w
             self._event(
                 self.controller.decision,
                 None,
@@ -1393,100 +1549,203 @@ class VoltageControlRuntime:
         return reading.grid_kw * 1_000 >= self.configuration.export_activation_w
 
     def initialise(self, reading: Reading, now: float) -> bool:
-        previous = self.journal.load()
-        self.journal_value = previous
-        for mode, actuator in (("import", self.import_actuator), ("export", self.export_actuator)):
+        """Capture both limits and settle what an earlier run left behind.
+
+        This only reads. A limit left reduced becomes outstanding and goes back
+        through `_restore_released` like any other, so it waits for a clear
+        voltage and for telemetry to recover. Everything is set from scratch
+        because a read that failed part way leads back here: a maximum lowered
+        by the failed attempt used to stay lowered for the whole run.
+        """
+        self.conservative_holds = []
+        self.recovering_modes = set()
+        for mode, actuator in self._actuators():
+            actuator.forget()
             actuator.before_write = lambda raw, mode=mode: self._prepare_write(mode, raw)
             actuator.after_write = lambda raw, mode=mode: self._complete_write(mode, raw)
-        import_current = self.import_actuator.capture()
-        export_current = self.export_actuator.capture()
-        import_w = import_current * self.import_actuator.resolution_w
-        if not self.import_actuator.minimum_w <= import_w <= self.import_actuator.maximum_w:
-            self.controller.decision = ControlDecision(
-                VoltageControlState.UNSUPPORTED,
-                ControlAction.SUSPENDED,
-                None,
-                None,
-                reading.meter_voltage_v,
-                None,
-                f"live import limit {import_w} W is outside the configured actuator bounds",
-            )
-            return False
+        previous = self.journal.load() or {}
+        for _, actuator in self._actuators():
+            actuator.capture()
+            actuator.last_checked_at = now
         notes: list[str] = []
         if previous and not previous.get("clean_shutdown", True):
-            for mode, actuator, current in (
-                ("import", self.import_actuator, import_current),
-                ("export", self.export_actuator, export_current),
+            for mode, actuator in self._actuators():
+                self._recover(mode, actuator, previous, reading, now, notes)
+        household: dict[str, int] = {}
+        for mode, actuator in self._actuators():
+            # A limit set in the Solis app is still the household's after a
+            # restart, and so is one set while the monitor was stopped or idle:
+            # the register no longer holds what the last run left there.
+            limit = actuator.baseline_raw
+            if limit is not None and (
+                limit == previous.get(f"household_{mode}_raw")
+                or limit != previous.get(f"baseline_{mode}_raw", limit)
             ):
-                if mode == "export" and not self.configuration.export_control_validated:
-                    notes.append("export recovery left untouched because its write gate is locked")
-                    continue
-                old_last = previous.get(f"last_commanded_{mode}_raw")
-                old_baseline = previous.get(f"baseline_{mode}_raw")
-                if not isinstance(old_last, int) or not isinstance(old_baseline, int):
-                    raise ValueError("invalid baseline or command in control journal")
-                if not actuator.minimum_w <= old_baseline * 100 <= actuator.maximum_w:
-                    raise ValueError("recovered baseline exceeds configured actuator bounds")
-                pending = previous.get(f"pending_{mode}_raw")
-                if pending is not None:
-                    if current not in (old_last, pending):
-                        raise ValueError("external modification during pending command recovery")
-                    old_last = current
-                    self._complete_write(mode, current)
-                if current != old_last:
-                    notes.append(f"{mode} external modification detected after unclean shutdown")
-                    continue
-                actuator.baseline_raw = old_baseline
-                actuator.last_commanded_raw = current
-                if self._active_now(reading, mode):
-                    self.conservative_holds.append(
-                        (actuator, actuator.maximum_w, now + CONSERVATIVE_HOLD_S)
-                    )
-                    actuator.maximum_w = min(actuator.maximum_w, old_baseline * 100)
-                    notes.append(f"resumed conservative {mode} limit after unclean shutdown")
-                else:
-                    changed, message = actuator.restore(now)
-                    if changed:
-                        notes.append(f"restored {mode} baseline after unclean shutdown")
-                    elif message != "baseline already present":
-                        notes.append(message)
-
-        import_current = self.import_actuator.capture(self.import_actuator.baseline_raw)
-        export_current = self.export_actuator.capture(self.export_actuator.baseline_raw)
+                actuator.household_raw = limit
+                household[f"household_{mode}_raw"] = limit
         self.journal_value = self.journal.start(
             str(uuid.uuid4()),
-            import_current
-            if self.import_actuator.baseline_raw is None
-            else self.import_actuator.baseline_raw,
-            export_current
-            if self.export_actuator.baseline_raw is None
-            else self.export_actuator.baseline_raw,
-            import_current,
-            export_current,
+            self.import_actuator.baseline_raw or 0,
+            self.export_actuator.baseline_raw or 0,
+            self.import_actuator.last_commanded_raw or 0,
+            self.export_actuator.last_commanded_raw or 0,
             datetime.now().astimezone().isoformat(timespec="seconds"),
+            **household,
         )
+        imports = self.import_actuator
+        if (
+            self.configuration.import_enabled
+            and not imports.outstanding
+            and not imports.minimum_w <= imports.commanded_w <= imports.configured_maximum_w
+        ):
+            imports.out_of_range_raw = imports.last_commanded_raw
+            self._event_out_of_range("import", imports)
         self.recovery_note = "; ".join(notes) if notes else None
         self.initialised = True
         return True
 
+    def _recover(
+        self,
+        mode: str,
+        actuator: _LimitActuator,
+        previous: dict[str, Any],
+        reading: Reading,
+        now: float,
+        notes: list[str],
+    ) -> None:
+        """Work out from an unclean journal whether the live limit is ours."""
+        if mode == "export" and not self.configuration.export_control_validated:
+            notes.append("export recovery left untouched because its write gate is locked")
+            return
+        last = previous.get(f"last_commanded_{mode}_raw")
+        baseline = previous.get(f"baseline_{mode}_raw")
+        if any(type(raw) is not int or not 0 <= raw <= 0xFFFF for raw in (last, baseline)):
+            raise ValueError("invalid baseline or command in control journal")
+        assert isinstance(baseline, int)
+        current = actuator.last_commanded_raw
+        # A write may or may not have arrived before the crash; either value is
+        # ours. Any other was set by the household and stands, whether or not a
+        # write was pending: refusing to start over it stopped the monitor too.
+        if current not in (last, previous.get(f"pending_{mode}_raw")):
+            notes.append(f"{mode} external modification detected after unclean shutdown")
+            return
+        actuator.baseline_raw = baseline
+        baseline_w = baseline * actuator.resolution_w
+        if actuator.outstanding:
+            self.recovering_modes.add(mode)
+            # Older journals do not say why the limit was reduced. Export is
+            # only ever cut hard for the voltage, so it is assumed there.
+            if previous.get(f"{mode}_voltage_cut", mode == "export"):
+                self.controller.note_recovered_cut(mode, now)
+            if baseline_w > actuator.configured_maximum_w:
+                notes.append(
+                    f"{mode} baseline of {baseline_w / 1_000:g} kW is above the configured "
+                    f"maximum of {actuator.configured_maximum_w / 1_000:g} kW and will be "
+                    "restored as the household's own limit"
+                )
+        if self._active_now(reading, mode):
+            self.conservative_holds.append((actuator, now + CONSERVATIVE_HOLD_S))
+            actuator.maximum_w = max(actuator.minimum_w, min(actuator.maximum_w, baseline_w))
+            notes.append(f"resumed conservative {mode} limit after unclean shutdown")
+
+    def _sample_age_s(self) -> float:
+        if self.last_meter_monotonic is None:
+            return math.inf
+        return time.monotonic() - self.last_meter_monotonic
+
+    def _voltage_allows_raise(self, mode: str, volts: float, rule: str) -> bool:
+        minimum_v, maximum_v = self.controller.voltage_bounds_v
+        margin_v = self.configuration.safety_margin_v if rule == "working" else 0.0
+        if mode == "import":
+            return volts > minimum_v + margin_v
+        return volts < maximum_v - margin_v
+
+    def _confirm_raise(self, mode: str) -> None:
+        """Refuse to raise a limit on a voltage that is old, or no longer clear.
+
+        The reads that come first (the rest of the poll, then the register's
+        own value) each take a round trip, so on a slow data logger the sample
+        behind the decision has always expired by now. The meter is asked again
+        rather than the 4 s being relaxed, and it is asked last.
+        """
+        leaving = self.raise_rule == "out"
+        if self.controller.recovering and not leaving:
+            raise WriteDeferred("increase deferred until telemetry has recovered")
+        fresh_age_s = self.configuration.fresh_age_s
+        if self._sample_age_s() <= fresh_age_s:
+            return
+        volts, grid_kw, sampled_at = self.client.read_grid_meter()
+        if volts is None:
+            raise WriteDeferred("increase deferred: no plausible meter voltage")
+        self.last_meter_monotonic = sampled_at
+        if self._sample_age_s() > fresh_age_s:
+            raise WriteDeferred(
+                f"increase deferred: the inverter takes longer than {fresh_age_s:g} s to answer"
+            )
+        if not leaving and not self._voltage_allows_raise(mode, volts, self.raise_rule):
+            raise VoltageMoved(volts, grid_kw, sampled_at)
+
     def _prepare_write(self, mode: str, raw: int) -> None:
         actuator = self.import_actuator if mode == "import" else self.export_actuator
-        if (
-            self.last_meter_monotonic is None
-            or time.monotonic() - self.last_meter_monotonic > self.configuration.stale_age_s
-        ):
-            raise ConnectionError("write deferred because telemetry has expired")
-        if raw > (actuator.last_commanded_raw or 0) and not self._fresh():
-            raise ConnectionError("power increase deferred until fresh telemetry recovers")
+        if raw > (actuator.last_commanded_raw or 0):
+            self._confirm_raise(mode)
         if self.journal_value is None:
-            raise RuntimeError("cannot write without a recovery journal")
-        self.journal.prepare_command(self.journal_value, mode, raw)
+            raise JournalError("there is no recovery journal")
+        try:
+            self.journal.prepare_command(
+                self.journal_value,
+                mode,
+                raw,
+                self.controller.holds_cut(mode, self.cycle_now),
+            )
+        except JournalError as exc:
+            self._note_journal_error(str(exc))
+            # The baseline is the one value that needs no record: whatever
+            # happens next, a restart finds the household's own limit in force.
+            if raw != actuator.baseline_raw:
+                raise
+        else:
+            self._note_journal_written()
 
     def _complete_write(self, mode: str, raw: int) -> None:
         if self.journal_value is None:
             raise RuntimeError("cannot acknowledge without a recovery journal")
-        self.journal.update_command(
-            self.journal_value, mode, raw, datetime.now().astimezone().isoformat(timespec="seconds")
+        timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
+        self._record(self.journal.update_command, self.journal_value, mode, raw, timestamp)
+
+    def _record(self, write: Callable[..., None], *arguments: Any) -> None:
+        """Bring the journal up to date with a register that has already
+        changed. A failure is retried: the record on disk still names the value
+        as pending, or predates the household's change, and recovery reads
+        either one correctly."""
+        try:
+            write(*arguments)
+        except JournalError as exc:
+            self._note_journal_error(str(exc))
+            self.journal_retry_at = self.cycle_now + self.external_check_interval_s
+        else:
+            self.journal_retry_at = None
+            self._note_journal_written()
+
+    def _note_journal_error(self, message: str) -> None:
+        if self.journal_error is None:
+            self._event(self.controller.decision, None, None, None, message)
+        self.journal_error = message
+
+    def _note_journal_written(self) -> None:
+        if self.journal_error is not None:
+            self.journal_error = None
+            self._event(
+                self.controller.decision, None, None, None, "the recovery journal is written again"
+            )
+
+    def _event_out_of_range(self, mode: str, actuator: _LimitActuator) -> None:
+        self._event(
+            self.controller.decision,
+            None,
+            (actuator.out_of_range_raw or 0) * actuator.resolution_w,
+            None,
+            f"{mode} control suspended: the live limit of {actuator.out_of_range_message}",
         )
 
     def _adopt_external_change(
@@ -1500,10 +1759,21 @@ class VoltageControlRuntime:
         if self.journal_value is None:
             raise RuntimeError("cannot adopt an external limit without a recovery journal")
         timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
-        self.journal.adopt_external(self.journal_value, mode, current_raw, timestamp)
-        decision = self.controller.adopt_external_limit(
-            mode, current_raw * actuator.resolution_w, sample
-        )
+        self._record(self.journal.adopt_external, self.journal_value, mode, current_raw, timestamp)
+        self.conservative_holds = [
+            hold for hold in self.conservative_holds if hold[0] is not actuator
+        ]
+        self.recovering_modes.discard(mode)
+        decision = self.controller.decision
+        if decision.mode == mode:
+            decision = self.controller.adopt_external_limit(
+                mode, current_raw * actuator.resolution_w, sample
+            )
+            self.last_event_signature = (
+                decision.state.value,
+                decision.mode or "",
+                decision.emergency,
+            )
         self._event(
             decision,
             sample.grid_kw,
@@ -1513,24 +1783,122 @@ class VoltageControlRuntime:
             f"{previous_raw * actuator.resolution_w / 1_000:g} to "
             f"{current_raw * actuator.resolution_w / 1_000:g} kW; adopted as new baseline",
         )
-        self.last_event_signature = (decision.state.value, decision.mode or "", decision.emergency)
 
-    def _synchronise_external_limit(
-        self,
-        sample: GridTelemetrySample,
-        now: float,
-    ) -> None:
-        if now - self.last_external_check_monotonic < self.external_check_interval_s:
-            return
-        self.last_external_check_monotonic = now
-        mode = self.active_mode or self.controller.detector._candidate(sample)
-        if mode not in {"import", "export"}:
-            return
-        actuator = self.import_actuator if mode == "import" else self.export_actuator
+    def _check_ownership(
+        self, mode: str, actuator: _LimitActuator, sample: GridTelemetrySample, now: float
+    ) -> bool:
+        """Read one live limit; True if the household has changed it."""
+        was_out_of_range = actuator.out_of_range_raw
         actuator.synchronise_external(now)
         change = actuator.consume_external_change()
         if change is not None:
             self._adopt_external_change(mode, actuator, change, sample)
+        if actuator.out_of_range_raw not in (None, was_out_of_range):
+            self._event_out_of_range(mode, actuator)
+        return change is not None
+
+    def _check_before_emergency(self, sample: GridTelemetrySample, now: float) -> None:
+        """Read the live limit before an emergency cut is worked out from it.
+
+        The household may have set a lower one since the last look, and a cut
+        counted from the old value would then raise it. An inverter that will
+        not answer, twice running, is cut from the last known limit instead:
+        the voltage is past its limit, and a read must not stand in the way.
+        """
+        mode = self.controller.emergency_mode(sample)
+        if mode is None:
+            return
+        actuator = self.import_actuator if mode == "import" else self.export_actuator
+        if actuator.commanded_w <= actuator.minimum_w and actuator.uncertain_raw is None:
+            return  # Nothing left to cut; the periodic check still runs.
+        if actuator.last_checked_at == now:
+            return  # Start-up has only just read it.
+        for refused_before in (False, True):
+            try:
+                self._check_ownership(mode, actuator, sample, now)
+            except ModbusResponseError as exc:
+                actuator.last_error = str(exc)
+                if not refused_before:
+                    continue  # A busy gateway's one refusal; ask again.
+            except (OSError, self.client.modbus_exception) as exc:
+                if mode not in self.unreadable_modes:
+                    self.unreadable_modes.add(mode)
+                    raise
+                actuator.last_error = str(exc)
+            self.unreadable_modes.discard(mode)
+            return
+
+    def _restore_wait_reason(self, mode: str, decision: ControlDecision, now: float) -> str | None:
+        """Why an unregulated limit cannot be raised to its baseline yet."""
+        since, _ = self.restore_waiting.setdefault(mode, (now, ""))
+        if self._enabled(mode) and self.controller.holds_cut(mode, now):
+            return "it was cut for the voltage and comes back in steps"
+        # A supply that idles between the working and the absolute limit would
+        # keep a limit reduced for good, so the margin is waived in the end.
+        self.raise_rule = "working" if now - since < self.restore_patience_s else "absolute"
+        volts = [v for v in (decision.raw_voltage_v, decision.filtered_voltage_v) if v is not None]
+        if not volts or not all(
+            self._voltage_allows_raise(mode, v, self.raise_rule) for v in volts
+        ):
+            return "waiting for the voltage to be clear"
+        return None
+
+    def _restore_released(
+        self, decision: ControlDecision, sample: GridTelemetrySample, now: float
+    ) -> None:
+        """Hand back every limit this program has changed and is not regulating.
+
+        Each direction on its own: one emergency used to take over from the
+        other direction and leave its limit reduced for the rest of the run.
+        """
+        if self.controller.recovering:
+            return
+        for mode, actuator in self._actuators():
+            if not actuator.outstanding or decision.mode == mode:
+                self.restore_waiting.pop(mode, None)
+                continue
+            if now < self.restore_not_before.get(mode, -math.inf):
+                continue
+            previous_w = actuator.commanded_w
+            waiting: str | None = None
+            changed = False
+            message = ""
+            try:
+                if (actuator.baseline_raw or 0) > (actuator.last_commanded_raw or 0):
+                    waiting = self._restore_wait_reason(mode, decision, now)
+                if waiting is None:
+                    changed, message = actuator.restore(now)
+            except (WriteDeferred, JournalError) as exc:
+                waiting = str(exc)
+                self.restore_not_before[mode] = now + self.external_check_interval_s
+            finally:
+                self.raise_rule = "working"
+            if waiting is not None:
+                since, last_reason = self.restore_waiting.get(mode, (now, ""))
+                if not last_reason:
+                    self._event(
+                        decision,
+                        sample.grid_kw,
+                        previous_w,
+                        None,
+                        f"{mode} limit not yet back to "
+                        f"{(actuator.baseline_raw or 0) * actuator.resolution_w / 1_000:g} kW: "
+                        f"{waiting}",
+                    )
+                self.restore_waiting[mode] = (since, waiting)
+                continue
+            change = actuator.consume_external_change()
+            if change is not None:
+                self._adopt_external_change(mode, actuator, change, sample)
+                continue
+            self._event(decision, sample.grid_kw, actuator.commanded_w, previous_w, message)
+            if changed and mode in self.recovering_modes:
+                self._note_recovered(mode)
+
+    def _note_recovered(self, mode: str) -> None:
+        self.recovering_modes.discard(mode)
+        note = f"restored {mode} baseline after unclean shutdown"
+        self.recovery_note = f"{self.recovery_note}; {note}" if self.recovery_note else note
 
     def update(self, reading: Reading, now: float, sampled_at: float) -> ControlDecision:
         age = (
@@ -1539,6 +1907,7 @@ class VoltageControlRuntime:
             else max(0.0, time.time() - sampled_at)
         )
         self.last_meter_monotonic = time.monotonic() - age
+        self.cycle_now = now
         self._lift_conservative_holds(now)
         if age > self.configuration.stale_age_s:
             return self.controller.communication_unavailable()
@@ -1558,8 +1927,28 @@ class VoltageControlRuntime:
         if not self.initialised:
             if age > self.configuration.fresh_age_s:
                 return self.controller.communication_unavailable()
-            if not self.initialise(reading, now):
+            if now < self.initialise_not_before:
                 return self.controller.decision
+            try:
+                self.initialise(reading, now)
+            except JournalError as exc:
+                # Nothing may be written without a journal, so there is nothing
+                # to do but say so, keep reading, and look again shortly.
+                self.initialise_not_before = now + self.external_check_interval_s
+                self.controller.decision = ControlDecision(
+                    VoltageControlState.SUSPENDED,
+                    ControlAction.SUSPENDED,
+                    None,
+                    None,
+                    reading.meter_voltage_v,
+                    None,
+                    f"voltage control cannot start: {exc}",
+                )
+                self._note_journal_error(str(exc))
+                return self.controller.decision
+        if self.journal_retry_at is not None and now >= self.journal_retry_at:
+            assert self.journal_value is not None
+            self._record(self.journal.write, self.journal_value)
 
         ev_charging = False
         ev_power_w = 0.0
@@ -1584,16 +1973,20 @@ class VoltageControlRuntime:
             ev_charge_window=charge_window is not None,
         )
         self.ev_limits_active = self.controller.ev_limits_apply(sample)
-        self._synchronise_external_limit(sample, now)
-        export_baseline_raw = self.export_actuator.baseline_raw
+        self._check_before_emergency(sample, now)
+        self.controller.detector.blocked_modes = frozenset(
+            mode for mode, each in self._actuators() if each.out_of_range_raw is not None
+        )
+        self.controller.import_maximum_w = self.import_actuator.ceiling_w
+        self.controller.export_maximum_w = self.export_actuator.ceiling_w
         decision = self.controller.evaluate(
             sample,
             self.import_actuator.commanded_w,
             self.export_actuator.commanded_w,
-            None
-            if export_baseline_raw is None
-            else export_baseline_raw * self.export_actuator.resolution_w,
+            (self.export_actuator.baseline_raw or 0) * self.export_actuator.resolution_w,
+            (self.import_actuator.baseline_raw or 0) * self.import_actuator.resolution_w,
         )
+        decision = self._explain_blocked(decision)
         # Under battery priority a restore belongs to a grid-charging
         # battery, never the car. Handing it to the car first, before the
         # ceiling write that could be suppressed, raised the car by a step on
@@ -1619,55 +2012,6 @@ class VoltageControlRuntime:
             decision = self._allocate_ev_priority(decision, sample, now, battery_charge_w)
         elif self.hypervolt_actuator is not None and ev_charging:
             decision = self._balance_ev_current(decision, sample, now)
-        regulating_states = {
-            VoltageControlState.IMPORT_REGULATING,
-            VoltageControlState.EXPORT_REGULATING,
-            VoltageControlState.EMERGENCY_LOW_VOLTAGE,
-            VoltageControlState.EMERGENCY_HIGH_VOLTAGE,
-        }
-        regulated_mode = decision.mode if decision.state in regulating_states else None
-        restoration_states = {
-            VoltageControlState.STANDBY,
-            VoltageControlState.GRID_CHARGING,
-            VoltageControlState.EXPORTING,
-        }
-        if (
-            self.active_mode is not None
-            and regulated_mode != self.active_mode
-            and decision.mode != self.active_mode
-            and decision.state in restoration_states
-            and self._fresh()
-        ):
-            previous_actuator: _LimitActuator = (
-                self.import_actuator if self.active_mode == "import" else self.export_actuator
-            )
-            previous_limit_w = previous_actuator.commanded_w
-            restored, restoration_message = previous_actuator.restore(now)
-            if restored and self.journal_value is not None:
-                self.journal.update_command(
-                    self.journal_value,
-                    self.active_mode,
-                    previous_actuator.last_commanded_raw or 0,
-                    datetime.now().astimezone().isoformat(timespec="seconds"),
-                )
-            self._event(
-                decision,
-                reading.grid_kw,
-                previous_actuator.commanded_w,
-                previous_limit_w,
-                restoration_message,
-            )
-        if regulated_mode is not None:
-            self.active_mode = regulated_mode
-        elif (
-            decision.state
-            not in {
-                VoltageControlState.COMMUNICATION_UNAVAILABLE,
-                VoltageControlState.RECOVERING,
-            }
-            and decision.mode != self.active_mode
-        ):
-            self.active_mode = None
         actuator: _LimitActuator | None = None
         if decision.mode == "import":
             actuator = self.import_actuator
@@ -1679,9 +2023,25 @@ class VoltageControlRuntime:
         command_message: str | None = None
         if actuator is not None and decision.desired_limit_w is not None:
             assert old_w is not None
-            changed, command_message = actuator.command(
-                decision.desired_limit_w, now, emergency=decision.emergency
-            )
+            try:
+                changed, command_message = actuator.command(
+                    decision.desired_limit_w, now, emergency=decision.emergency
+                )
+            except (WriteDeferred, JournalError) as exc:
+                # The link is fine, so this is a hold, not a lost connection.
+                command_message = str(exc)
+                if isinstance(exc, VoltageMoved):
+                    # Act on it now when it calls for a cut: the next poll of a
+                    # slow data logger can be ten seconds away.
+                    newer = replace(
+                        reading,
+                        meter_voltage_v=exc.volts,
+                        grid_kw=exc.grid_kw,
+                        meter_sample_monotonic=exc.sampled_at,
+                    )
+                    moved = replace(sample, raw_voltage_v=exc.volts, grid_kw=exc.grid_kw)
+                    if self.controller.emergency_mode(moved) is not None:
+                        return self.update(newer, now, sampled_at)
             external_change = actuator.consume_external_change()
             if external_change is not None:
                 self._adopt_external_change(decision.mode or "", actuator, external_change, sample)
@@ -1705,6 +2065,17 @@ class VoltageControlRuntime:
                 reason=f"{decision.reason}; {command_message}",
             )
             self.controller.decision = decision
+        if not changed:
+            # Not in the same cycle as a write: on a slow data logger every
+            # further request holds up the next voltage reading.
+            for mode, each in self._actuators():
+                due = each.last_checked_at is None or (
+                    now - each.last_checked_at >= self.external_check_interval_s
+                )
+                if due and (decision.mode == mode or each.out_of_range_raw is not None):
+                    self._check_ownership(mode, each, sample, now)
+                    decision = self.controller.decision
+            self._restore_released(decision, sample, now)
 
         signature = (decision.state.value, decision.mode or "", decision.emergency)
         if changed or signature != self.last_event_signature:
@@ -1740,6 +2111,23 @@ class VoltageControlRuntime:
                 decision,
                 emergency_intervention=changed and decision.emergency,
             )
+        return decision
+
+    def _explain_blocked(self, decision: ControlDecision) -> ControlDecision:
+        """Say why a direction is not being controlled, unless the other is."""
+        if decision.state != VoltageControlState.STANDBY:
+            return decision
+        for mode, actuator in self._actuators():
+            if actuator.out_of_range_raw is not None and self._enabled(mode):
+                decision = replace(
+                    decision,
+                    state=VoltageControlState.SUSPENDED,
+                    action=ControlAction.SUSPENDED,
+                    reason=f"{mode} control is suspended: the live limit of "
+                    f"{actuator.out_of_range_message}",
+                )
+                self.controller.decision = decision
+                break
         return decision
 
     def _allocate_ev_priority(
@@ -2012,34 +2400,69 @@ class VoltageControlRuntime:
             self.streamed_events_revision = self.events_revision
         return result
 
+    # The menu bar waits 15 s for the poller to leave and the hub 20 s.
+    shutdown_retry_s = 6.0
+    shutdown_attempts = 3
+
     def shutdown(self) -> list[str]:
+        """Hand back every limit this program changed, then close.
+
+        Wattlark's hub looks for "baseline restoration deferred" and "baseline
+        restoration failed" in these messages to tell whether the household's
+        limit is back, so keep the words.
+        """
         messages: list[str] = []
-        restoration_failed = False
-        if self.initialised and self._fresh():
-            now = time.monotonic()
-            for label, actuator in (
-                ("import", self.import_actuator),
-                ("export", self.export_actuator),
-            ):
+        started = time.monotonic()
+        left_reduced = False
+        if self.initialised and any(each.outstanding for _, each in self._actuators()):
+            self.raise_rule = "out"
+            # One retry: a dead link must not use up the time allowed to leave.
+            self.client.limit_retries(1)
+        for mode, actuator in self._actuators() if self.initialised else ():
+            for attempt in range(1, self.shutdown_attempts + 1):
+                if not actuator.outstanding:
+                    break
                 try:
-                    changed, message = actuator.restore(now)
+                    changed, message = actuator.restore(time.monotonic())
+                    change = actuator.consume_external_change()
+                    if change is not None and self.journal_value is not None:
+                        self._record(
+                            self.journal.adopt_external,
+                            self.journal_value,
+                            mode,
+                            change[1],
+                            datetime.now().astimezone().isoformat(timespec="seconds"),
+                        )
                     if changed or "external modification" in message:
-                        messages.append(f"{label}: {message}")
+                        messages.append(f"{mode}: {message}")
+                    break
                 except Exception as exc:
-                    restoration_failed = True
-                    messages.append(f"{label}: baseline restoration failed: {exc}")
-            if self.journal_value is not None and not restoration_failed:
-                try:
-                    self.journal.mark_clean(
-                        self.journal_value,
-                        datetime.now().astimezone().isoformat(timespec="seconds"),
+                    deferred = isinstance(exc, WriteDeferred)
+                    if isinstance(exc, WriteNotTaken):
+                        deferred = attempt == self.shutdown_attempts
+                    if (
+                        not deferred
+                        and attempt < self.shutdown_attempts
+                        and time.monotonic() - started < self.shutdown_retry_s
+                    ):
+                        time.sleep(0.5)
+                        continue
+                    left_reduced = True
+                    messages.append(
+                        f"{mode}: baseline restoration {'deferred' if deferred else 'failed'}: "
+                        f"{exc}; the limit is left at {actuator.commanded_w / 1_000:g} kW and "
+                        "the next start will return it to "
+                        f"{(actuator.baseline_raw or 0) * actuator.resolution_w / 1_000:g} kW"
                     )
-                except OSError as exc:
-                    messages.append(f"journal clean-shutdown update failed: {exc}")
-        elif self.initialised:
-            messages.append(
-                "baseline restoration deferred: telemetry is not fresh; journal retained"
-            )
+                    break
+        if self.journal_value is not None and not left_reduced:
+            try:
+                self.journal.mark_clean(
+                    self.journal_value,
+                    datetime.now().astimezone().isoformat(timespec="seconds"),
+                )
+            except JournalError as exc:
+                messages.append(f"journal clean-shutdown update failed: {exc}")
         if self.hypervolt_actuator is not None:
             messages.append(
                 "hypervolt: charging current left at its last commanded value; "
@@ -3510,21 +3933,6 @@ def main() -> int:
             if hasattr(signal, name):
                 signal.signal(getattr(signal, name), signal.SIG_IGN)
         try:
-            if (
-                voltage_runtime
-                and voltage_runtime.initialised
-                and slow_metrics is not None
-                and not voltage_runtime.telemetry_fresh()
-            ):
-                # A poll here takes 3 to 11 s, longer than the 4 s freshness
-                # the baseline restore needs, so a shutdown usually found its
-                # last reading stale, left the reduced ceiling and was unclean.
-                try:
-                    voltage_runtime.note_meter_reading(
-                        client.poll_fast(slow_metrics, args.pv, meter_voltage_enabled=True)
-                    )
-                except Exception as exc:
-                    print(f"voltage control shutdown: no fresh reading: {exc}", file=sys.stderr)
             if voltage_runtime:
                 for message in voltage_runtime.shutdown():
                     print(f"voltage control shutdown: {message}", file=sys.stderr)
