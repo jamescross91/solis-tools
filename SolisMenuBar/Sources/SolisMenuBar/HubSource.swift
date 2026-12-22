@@ -188,6 +188,11 @@ final class HubSource: TelemetrySource {
                 apply(poller)
             }
         case let .snapshot(snapshot):
+            // Besides greeting a connection, a hub sends one in place of the
+            // samples a slow client had fallen behind on. Those are missing
+            // here, so the next connection has to ask for them.
+            longProgress.interrupted()
+            controlProgress.interrupted()
             if let poller = snapshot.poller {
                 apply(poller)
             }

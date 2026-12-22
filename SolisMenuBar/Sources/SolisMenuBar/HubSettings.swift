@@ -177,10 +177,12 @@ final class HubSettingsModel: ObservableObject {
     /// Whether the form is for another hub than the one the learned public
     /// address came from. Every hub has its own token, so a new token is the
     /// sign, as is another hub chosen from the list. A new address is not: the
-    /// same hub may have moved, and its public address is still good.
+    /// same hub may have moved, and its public address is still good. Nor is
+    /// no choice at all, which names no hub.
     private var namesAnotherHub: Bool {
         token.trimmingCharacters(in: .whitespacesAndNewlines) != savedToken
-            || preferredHubID != defaults.string(forKey: HubSettingsStore.preferredKey) ?? ""
+            || (!preferredHubID.isEmpty
+                && preferredHubID != defaults.string(forKey: HubSettingsStore.preferredKey) ?? "")
     }
 
     var addressProblem: String? {

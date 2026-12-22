@@ -226,6 +226,12 @@ final class HistoryBufferTests: XCTestCase {
         // Never further back than the chart goes.
         let later = start.addingTimeInterval(3 * window)
         XCTAssertEqual(progress.begin(now: later), later.addingTimeInterval(-window))
+
+        // Samples lost in the middle of a connection end what is held there.
+        progress.filled(upTo: later)
+        progress.interrupted()
+        progress.received(later.addingTimeInterval(600))
+        XCTAssertEqual(progress.completeUpTo, later)
     }
 
     /// A live sample that arrives when the history did not must not hide the

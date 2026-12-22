@@ -98,7 +98,13 @@ final class HubAddressTests: XCTestCase {
         XCTAssertNil(form.connection.learnedRemoteURL)
         form.token = "one"
         XCTAssertNotNil(form.connection.learnedRemoteURL)
+        // Clearing the choice names no other hub.
+        form.clearChoice()
+        XCTAssertNotNil(form.connection.learnedRemoteURL)
+        form.preferredHubID = "hub-2"
+        XCTAssertNil(form.connection.learnedRemoteURL)
 
+        form.preferredHubID = "hub-1"
         form.token = "two"
         _ = form.save()
         XCTAssertNil(HubSettingsStore.connectionSettings(defaults).learnedRemoteURL)
