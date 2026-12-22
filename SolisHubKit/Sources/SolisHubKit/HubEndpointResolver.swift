@@ -82,6 +82,23 @@ public final class HubEndpointResolver: @unchecked Sendable {
     private let queue = DispatchQueue(label: "solis-hub.endpoint-resolver")
     private let resolveAddresses: Bool
 
+    /// How long an empty scan is given before it is called complete. RFC 6762
+    /// puts at least a second between a browser's first two queries, and
+    /// multicast over Wi-Fi is not acknowledged, so a shorter wait gives a
+    /// lost first query or answer no second chance. A hub that answers ends
+    /// the wait at once.
+    public static let initialScanAllowance: TimeInterval = 2.5
+    /// How long one address lookup may take, and the pause before another.
+    private static let resolutionTimeout: TimeInterval = 5
+    private static let resolutionRetryDelay: TimeInterval = 5
+
+    /// One address lookup in flight. Numbered, because cancelling a connection
+    /// calls back later, when another for the same service may have replaced it.
+    private struct Resolution {
+        let number: Int
+        let connection: NWConnection
+    }
+
     private struct Service {
         var name: String
         var hubID: String?
@@ -95,7 +112,8 @@ public final class HubEndpointResolver: @unchecked Sendable {
     private var browser: NWBrowser?
     private var monitor: NWPathMonitor?
     private var services: [String: Service] = [:]
-    private var resolvers: [String: NWConnection] = [:]
+    private var resolvers: [String: Resolution] = [:]
+    private var resolutionCount = 0
     private var pathSatisfied = true
     private var pathTracker = HubPathRevisionTracker()
     private var discoveryProblem: String?
@@ -131,8 +149,8 @@ public final class HubEndpointResolver: @unchecked Sendable {
             monitor?.cancel()
             browser = nil
             monitor = nil
-            for connection in resolvers.values {
-                connection.cancel()
+            for resolution in resolvers.values {
+                resolution.connection.cancel()
             }
             resolvers.removeAll()
             continuation.finish()
@@ -169,7 +187,7 @@ public final class HubEndpointResolver: @unchecked Sendable {
             discoveryProblem = nil
             // Results follow the ready state within moments; an empty network
             // reports nothing at all, so the scan is called complete on a timer.
-            queue.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+            queue.asyncAfter(deadline: .now() + Self.initialScanAllowance) { [weak self] in
                 guard let self, !self.stopped else { return }
                 self.scanCompleted = true
                 self.publish()
@@ -216,19 +234,25 @@ public final class HubEndpointResolver: @unchecked Sendable {
         }
         for name in services.keys where !seen.contains(name) {
             services[name] = nil
-            resolvers[name]?.cancel()
+            resolvers[name]?.connection.cancel()
             resolvers[name] = nil
         }
         if !results.isEmpty {
             scanCompleted = true
         }
-        if resolveAddresses {
-            for service in services.values
-            where (service.url == nil || service.stale) && resolvers[service.name] == nil {
-                resolve(service)
-            }
-        }
+        resolveMissingAddresses()
         publish()
+    }
+
+    /// Looks up every service with no current address and no lookup in flight.
+    /// Nothing is tried offline, where every lookup would only wait;
+    /// pathChanged calls this again once there is a network.
+    private func resolveMissingAddresses() {
+        guard !stopped, resolveAddresses, pathSatisfied else { return }
+        for service in services.values
+        where (service.url == nil || service.stale) && resolvers[service.name] == nil {
+            resolve(service)
+        }
     }
 
     /// A Bonjour service has a name, not an address. Opening a connection to
@@ -242,22 +266,33 @@ public final class HubEndpointResolver: @unchecked Sendable {
         }
         let connection = NWConnection(to: service.endpoint, using: parameters)
         let name = service.name
+        resolutionCount += 1
+        let number = resolutionCount
         connection.stateUpdateHandler = { [weak self] state in
-            self?.resolverStateChanged(name: name, state: state)
+            self?.resolverStateChanged(name: name, number: number, state: state)
         }
-        resolvers[name] = connection
+        resolvers[name] = Resolution(number: number, connection: connection)
         connection.start(queue: queue)
+        // A host that never answers leaves the connection preparing for far
+        // longer than anyone would wait for the LAN address.
+        queue.asyncAfter(deadline: .now() + Self.resolutionTimeout) { [weak self] in
+            self?.resolutionFailed(name: name, number: number)
+        }
     }
 
-    private func resolverStateChanged(name: String, state: NWConnection.State) {
+    private func resolverStateChanged(name: String, number: Int, state: NWConnection.State) {
+        guard let resolution = resolvers[name], resolution.number == number else { return }
         switch state {
         case .ready:
-            let url = Self.url(for: resolvers[name]?.currentPath?.remoteEndpoint)
-            resolvers[name]?.cancel()
+            let url = Self.url(for: resolution.connection.currentPath?.remoteEndpoint)
+            resolution.connection.cancel()
             resolved(name: name, url: url)
-        case .failed:
-            resolvers[name]?.cancel()
-            resolutionFailed(name: name)
+        case .waiting, .failed:
+            // A refused connection is reported as waiting, and is then tried
+            // again only when the network path changes. The hub's
+            // advertisement is a static file that is up before the hub is
+            // listening, so after a reboot of its Pi that was for ever.
+            resolutionFailed(name: name, number: number)
         default:
             break
         }
@@ -273,15 +308,13 @@ public final class HubEndpointResolver: @unchecked Sendable {
         publish()
     }
 
-    private func resolutionFailed(name: String) {
+    private func resolutionFailed(name: String, number: Int) {
+        guard let resolution = resolvers[name], resolution.number == number else { return }
+        resolution.connection.cancel()
         resolvers[name] = nil
         // Retry later; the service may simply not be answering yet.
-        queue.asyncAfter(deadline: .now() + 5) { [weak self] in
-            guard let self, !self.stopped, self.resolveAddresses,
-                  let service = self.services[name], service.url == nil || service.stale,
-                  self.resolvers[name] == nil
-            else { return }
-            self.resolve(service)
+        queue.asyncAfter(deadline: .now() + Self.resolutionRetryDelay) { [weak self] in
+            self?.resolveMissingAddresses()
         }
     }
 
@@ -323,19 +356,15 @@ public final class HubEndpointResolver: @unchecked Sendable {
 
     private func pathChanged(satisfied: Bool, signature: Set<String>) {
         let moved = pathTracker.observe(signature)
+        guard satisfied != pathSatisfied || moved else { return }
+        pathSatisfied = satisfied
         if moved {
             // The hub's address may differ on the new network.
             for name in services.keys {
                 services[name]?.stale = true
             }
-            if resolveAddresses {
-                for service in services.values where resolvers[service.name] == nil {
-                    resolve(service)
-                }
-            }
         }
-        guard satisfied != pathSatisfied || moved else { return }
-        pathSatisfied = satisfied
+        resolveMissingAddresses()
         publish()
     }
 

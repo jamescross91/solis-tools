@@ -92,6 +92,26 @@ final class HubEndpointTests: XCTestCase {
         XCTAssertEqual(candidates.count, 1)
     }
 
+    /// Bonjour finding the hub at the address already typed changed that
+    /// endpoint into one needing proof, which no longer equalled the one in
+    /// use, so a good connection was dropped and made again.
+    func testFindingTheTypedAddressByBonjourDoesNotDropTheConnection() throws {
+        let settings = HubConnectionSettings(
+            lanURL: try url("http://10.0.0.5:8765"), preferredHubID: "mine"
+        )
+        let current = try XCTUnwrap(
+            HubEndpointSelector.candidates(settings: settings, discovered: []).first
+        )
+        let found = try discovered("b", id: "mine", address: "http://10.0.0.5:8765")
+        let candidates = HubEndpointSelector.candidates(settings: settings, discovered: [found])
+        XCTAssertEqual(candidates, [current])
+        XCTAssertFalse(HubReconnectPolicy.shouldReconnect(current: current, candidates: candidates))
+        // An address only Bonjour gave must still prove itself.
+        let moved = try discovered("b", id: "mine", address: "http://10.0.0.6:8765")
+        let both = HubEndpointSelector.candidates(settings: settings, discovered: [moved])
+        XCTAssertEqual(both.map(\.requiresProof), [true, false])
+    }
+
     /// The token goes to a LAN hub in clear text, and any host can advertise
     /// the service, so a discovered hub is never used until it is chosen, not
     /// even when it is the only one.

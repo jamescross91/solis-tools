@@ -48,6 +48,16 @@ versioning](https://semver.org/spec/v2.0.0.html).
   freshness window. A slow data logger takes 3 to 11 s per poll, so most
   shutdowns found their reading stale, left the reduced ceiling in place and
   were recorded as unclean.
+- The menu bar finds its hub on the LAN again after the hub's machine has
+  restarted. The hub advertises itself before it is listening, and one refused
+  connection stopped the search for its address until the network changed, so
+  the Mac stayed on the remote address or on none. The search is now retried
+  every few seconds.
+- Before starting its own poller, the menu bar looks for a hub on the network
+  for up to 2.5 seconds, not 0.7. The shorter look asked only once, and a lost
+  question or answer let a second controller start.
+- The menu bar no longer drops a good connection to a typed hub address when
+  it also finds that hub by Bonjour.
 
 ## 0.10.0
 

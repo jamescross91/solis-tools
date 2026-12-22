@@ -201,13 +201,16 @@ public enum HubEndpointSelector {
         // chosen in the UI or learned from the hub on an earlier connection,
         // and even then any host on the network could advertise its ID, so
         // these endpoints must prove they hold the token before it is sent.
+        // An address the person typed is trusted however else it was found:
+        // asking the same address for proof made it a different endpoint, so
+        // Bonjour finding a hub already connected by address dropped it.
         if let preferred = settings.preferredHubID {
             let eligible = discovered
                 .filter { $0.hubID == preferred }
                 .sorted { $0.name < $1.name }
             for hub in eligible {
                 if let url = hub.url {
-                    add(HubEndpoint(kind: .lan, baseURL: url, requiresProof: true))
+                    add(HubEndpoint(kind: .lan, baseURL: url, requiresProof: url != settings.lanURL))
                 }
             }
         }
