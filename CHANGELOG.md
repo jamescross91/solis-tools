@@ -42,6 +42,10 @@ versioning](https://semver.org/spec/v2.0.0.html).
   seconds. A restore also waits for the voltage to be clear.
 - An emergency cut counts from the power being imported, not from the limit, so
   the first one already helps when the limit is well above the import.
+- An emergency cuts the car even when the import ceiling is already at its 1 kW
+  floor. The car's cut was a share of the ceiling's, which was then nothing, so
+  a car drawing 7 kW kept it. It is now cut by the emergency step itself, and
+  not again until the charger has had time to follow.
 - A value the inverter will not take in full is no longer a lost connection.
 - With no room on the disk for the recovery journal the limits are held where
   they are and the stream says why, instead of the connection being dropped on

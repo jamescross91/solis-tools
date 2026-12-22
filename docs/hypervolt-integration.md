@@ -143,6 +143,15 @@ While the battery is idle or discharging there is nothing to protect, so:
   current moves the voltage;
 - a restore goes back to the car first.
 
+In an emergency the car's share is worked out from the 2 kW the emergency calls
+for (`--emergency-reduction-w`), not from the change to the ceiling. The two
+differ when the ceiling comes down from well above the import, and when it is
+already at its 1 kW floor and cannot come down at all: the car then used to keep
+its full current through an emergency only it could answer. The charger takes a
+few seconds to follow, so the car is cut at most once per `--control-settle-time`
+while the ceiling is still cut on every sample. An ordinary reduction with the
+ceiling at its floor leaves the car alone.
+
 Trimming unused Solis import allowance down to measured demand
 (`ControlDecision.allowance_trim`) is bookkeeping for the Solis register, not a
 response to voltage, and never touches the car under any priority. Before

@@ -8,10 +8,13 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+from hypervolt_client import HypervoltState
 from solis_poll import (
+    HypervoltCurrentActuator,
     ImportLimitActuator,
     Reading,
     VoltageControlRuntime,
@@ -1275,6 +1278,68 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
             self.assertEqual(client.meter_reads, 1)
             self.assertEqual(client.writes, [90, 140])
             self.assertEqual(messages, ["import: captured baseline restored"])
+
+    def charging_car(self, directory: str, limit_raw: int, **changes: Any):
+        """A runtime with a car drawing 32 A; (inverter, currents asked for, step)."""
+        client = FakeClient()
+        client.raw = limit_raw
+        asked: list[int] = []
+        state = HypervoltState(
+            charging=True, max_current_ma=32_000, true_milli_amps=32_000, connected=True
+        )
+
+        def set_max_current_ma(milliamps: int) -> None:
+            asked.append(milliamps)
+            state.max_current_ma = state.true_milli_amps = milliamps
+
+        car = SimpleNamespace(state=state, set_max_current_ma=set_max_current_ma)
+        runtime = VoltageControlRuntime(
+            client,  # type: ignore[arg-type]
+            DynamicVoltageConfiguration(enabled=True, hypervolt_enabled=True, **changes),
+            5,
+            Path(directory) / "journal.json",
+            None,
+            30,
+            HypervoltCurrentActuator(car, 6, 32, 5),  # type: ignore[arg-type]
+        )
+        self.addCleanup(runtime.shutdown)
+
+        def step(now: float, voltage: float, grid_kw: float, battery: str = "Idle"):
+            state.updated_monotonic = time.monotonic()
+            return runtime.update(
+                replace(reading(grid_kw, battery), meter_voltage_v=voltage), now, time.time()
+            )
+
+        return client, asked, step
+
+    def test_an_emergency_still_cuts_the_car_with_the_ceiling_at_its_floor(self):
+        """The ceiling has nothing left to give, the car draws 7 kW, and it
+        used to keep every amp because the ceiling did not change."""
+        with tempfile.TemporaryDirectory() as directory:
+            client, asked, step = self.charging_car(directory, 10)
+            step(0, 214, -7.5)
+            self.assertEqual(client.writes, [])
+            self.assertEqual(len(asked), 1)
+            # 2 kW at 214 V is 9.3 A.
+            self.assertAlmostEqual(asked[0], 32_000 - 9_346, delta=10)
+            # The charger takes seconds to follow, so half-second polls must not
+            # each take another 9 A.
+            for now in (0.5, 1, 2, 4.5):
+                step(now, 214, -7.5)
+            self.assertEqual(len(asked), 1)
+            step(5.5, 214, -5.5)
+            self.assertEqual(len(asked), 2)
+            # It climbs back only once the voltage is clear of the target.
+            step(12, 216, -3.5)
+            self.assertEqual(len(asked), 2)
+
+    def test_a_deep_ceiling_cut_costs_the_car_only_the_emergency_step(self):
+        """14 kW down to 5.5 kW is 8.5 kW off the ceiling, 2 kW off the import."""
+        with tempfile.TemporaryDirectory() as directory:
+            client, asked, step = self.charging_car(directory, 140)
+            step(0, 214, -7.5)
+            self.assertEqual(client.writes, [55])
+            self.assertAlmostEqual(asked[0], 32_000 - 9_346, delta=10)
 
     def test_ev_priority_changes_on_the_running_poller(self):
         with tempfile.TemporaryDirectory() as directory:

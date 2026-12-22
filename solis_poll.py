@@ -1384,6 +1384,7 @@ class VoltageControlRuntime:
         self.octopus_monitor = octopus_monitor
         self.ev_window_active = False
         self.ev_limits_active = False
+        self.ev_emergency_at: float | None = None
         self.window_schedule: OctopusSchedule | None = None
         self.window_active: ChargeWindow | None = None
         self.window_recheck_at = 0.0
@@ -2160,7 +2161,21 @@ class VoltageControlRuntime:
             return decision  # no confirmed Hypervolt state yet; do not guess
         if decision.allowance_trim:
             return decision
-        delta_w = decision.desired_limit_w - self.import_actuator.commanded_w
+        emergency = decision.action == ControlAction.EMERGENCY
+        if emergency:
+            # The car's share of the cut the emergency calls for, not of the
+            # change to the ceiling. That is nothing at all once the ceiling is
+            # at its floor, which left a car drawing 7 kW through an emergency
+            # nobody else could answer, and far more than is called for when
+            # the ceiling comes down from well above the import.
+            if (
+                self.ev_emergency_at is not None
+                and now - self.ev_emergency_at < self.configuration.settle_time_s
+            ):
+                return decision  # The charger is still following the last cut.
+            delta_w = -self.configuration.emergency_reduction_w
+        else:
+            delta_w = decision.desired_limit_w - self.import_actuator.commanded_w
         if delta_w == 0:
             return decision
         priority = self.configuration.ev_priority
@@ -2193,11 +2208,11 @@ class VoltageControlRuntime:
             return decision
         new_ev_ma = round(new_ev_w / voltage_v * 1000)
         try:
-            self.hypervolt_actuator.command_ma(
-                new_ev_ma, now, emergency=decision.action == ControlAction.EMERGENCY
-            )
+            self.hypervolt_actuator.command_ma(new_ev_ma, now, emergency=emergency)
         except HypervoltError:
             return decision
+        if emergency:
+            self.ev_emergency_at = now
         return replace(
             decision,
             reason=f"{decision.reason}; EV current adjusted towards {new_ev_w / 1_000:.2f} kW",
