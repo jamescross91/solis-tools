@@ -497,6 +497,12 @@ control settings and signs the hub in to Hypervolt and Octopus; the hub checks
 each change with the poller's own rules and applies it by restarting its
 poller.
 
+Over an http address the menu bar sends the hub's token only after the hub has
+proved it is yours, so the same address on another network is not given it.
+The token itself is not encrypted on the home network; use an https address if
+that matters to you. See [SECURITY.md](SECURITY.md). Update the hub before the
+menu bar.
+
 ## Recording and restored history
 
 Append every successful sample to CSV or JSONL:

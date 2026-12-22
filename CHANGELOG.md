@@ -5,7 +5,48 @@ versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+Update the Wattlark hub before the menu bar. A hub without `/v1/identity` is
+no longer sent the token over http, and one found by Bonjour needs the newer
+proof described under Security. An https address works with any hub.
+
+### Security
+
+- The hub's token is sent over plain http only after the hub at that address
+  has proved it is the person's hub. The menu bar used to send it, unasked, to
+  whatever answered at a typed home address, so another network with a device
+  at the same address was given it. The check covers the stream, the history,
+  the hub's settings, both sign-ins and Test connection, and applies to names
+  such as `wattlark.local` too.
+- The proof now names the hub's own address and port. The 0.9.0 notes said a
+  device that merely advertises the hub's ID gets nothing. That was wrong: it
+  could pass the question on to the real hub, return the hub's answer and be
+  sent the token.
+- A hub with the older proof still works at a typed address, where a hostile
+  network that owns the address can still pass the question on. Updating the
+  hub closes that.
+- Over http the token still crosses the home network unencrypted, and so do
+  the Hypervolt password and Octopus key while signing in. SECURITY.md says
+  what the check does not cover.
+- Requests to the hub over http no longer use the system's proxy, which a
+  network can set. Redirects from the hub are refused, as before.
+
+### Changed
+
+- A hub in a container or behind port forwarding, or a reverse proxy, cannot be
+  used by an http address, because it cannot prove that address. Use its https
+  address. http to a public address stops working once the hub is updated.
+- A wrong token for a home address is reported as "The hub at ... does not hold
+  this access token", because the token is no longer sent to find out.
+- SolisHubKit makes the check inside `URLSessionHTTPTransport` and
+  `URLSessionHubTransport`, so an app that uses them needs no change.
+  `HubIdentity.verify` and the `verifyIdentity` parameter of `HubClient.init`
+  are gone. `HubIdentityError.notProven` now carries the host, and the enum has
+  three more cases. `HubHTTPTransport` gains `fetch(_:for:)`, with a default.
+
 ### Added
+
+- `HubProvingTransport` in SolisHubKit puts the same check in front of an app's
+  own transport, so its tests can play an impostor and see what it is sent.
 
 - `ev-priority battery|ev|balanced` on stdin changes `--ev-priority` on the
   running poller, and `voltage_control.live_settings` says it can. A Wattlark

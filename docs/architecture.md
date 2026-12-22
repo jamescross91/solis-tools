@@ -219,11 +219,27 @@ from one to the other.
 ### SolisHubKit
 
 `SolisHubKit/` is a Swift package (macOS 13, iOS 17; Apple system frameworks
-only: Foundation, Network and Security, no third-party dependencies) shared by the menu bar and the iOS app. It holds the stream contract
+only: Foundation, Network, CryptoKit and Security, no third-party dependencies) shared by the menu bar and the iOS app. It holds the stream contract
 types and `StreamDecoder` (moved out of the menu bar's `Models.swift`, with their contract
 tests), the hub message types, `HubClient`, the merged state, endpoint
 resolution (Bonjour then LAN then remote), the history client and Keychain
 storage. See [hub-ios-integration.md](hub-ios-integration.md).
+
+`HubProver` is the only place that decides whether an http address may be sent
+the token. Both URLSession transports send through it, so no client can forget
+to ask. It looks a name up itself, asks each numeric address
+`GET /v1/identity` with a fresh nonce, and sends the request to the numeric
+address that proved itself, because a second lookup could give another. The
+proof is an HMAC, keyed by the token, over the nonce and the address and port
+the hub's own socket accepted on; a device that passes the question on gets an
+answer naming the hub's address and not its own. A pass lasts 10 seconds for
+requests, is never reused for a stream, and ends when the network changes. It
+is judged once more immediately before sending, because an app can be suspended
+in between. Nothing is stored: the nonce is longer than older apps send, and an
+updated hub gives such a nonce no older proof, so an older proof can only come
+from a hub not yet updated. That is accepted for a typed address and refused
+for one found by Bonjour. https is sent without a check, since TLS names the
+host. [SECURITY.md](../SECURITY.md) lists what this does not cover.
 
 ### Two menu-bar sources
 
