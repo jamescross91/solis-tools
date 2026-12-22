@@ -1,0 +1,36 @@
+name: Retry lost runners
+
+# Runs in the context of main with a token that can write to Actions, so it
+# never checks out, downloads or interpolates anything from the run it judges:
+# the run's number is the only thing taken from the event, and the script comes
+# from main.
+on:
+  workflow_run:
+    workflows: [CI, CodeQL]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    name: Retry jobs that never got a runner
+    # The script checks both again. Here they save a runner after every run
+    # that passed, and after the retry itself.
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Re-run once if only runners were missing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: python3 scripts/retry_lost_runners.py

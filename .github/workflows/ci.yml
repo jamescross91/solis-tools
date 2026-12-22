@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
   schedule:
+    # Linux only. GitHub often has no macOS machine for this run, and it then
+    # failed without testing anything. Changes still run on macOS, CodeQL still
+    # builds the Swift app weekly, and a manual run covers everything.
     - cron: "37 5 * * 1"
   workflow_dispatch:
 
@@ -89,10 +92,12 @@ jobs:
       matrix:
         # The suite is standard library plus PyModbus, so the floor, the
         # ceiling and macOS bracket every supported combination.
+        os: ${{ fromJSON(github.event_name == 'schedule' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
+        python-version: ["3.10", "3.14"]
+        exclude:
+          - {python-version: "3.10", os: macos-latest}
         include:
           - {python-version: "3.10", os: ubuntu-latest, pymodbus: "pymodbus==3.10.*"}
-          - {python-version: "3.14", os: ubuntu-latest, pymodbus: ""}
-          - {python-version: "3.14", os: macos-latest, pymodbus: ""}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -149,6 +154,7 @@ jobs:
 
   menubar:
     name: macOS menu-bar build
+    if: github.event_name != 'schedule'
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -219,7 +225,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        os: ${{ fromJSON(github.event_name == 'schedule' && '["ubuntu-latest"]' || '["macos-latest", "ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:

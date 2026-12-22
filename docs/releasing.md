@@ -60,6 +60,12 @@ its new URL may not yet exist. Do not announce availability until Release and
 its Published Homebrew installation jobs pass. The pre-publication CI jobs use
 local candidates, not missing public URLs.
 
+GitHub sometimes has no macOS machine for a job and cancels it after about 15
+minutes, which fails CI without testing anything. `retry.yml` re-runs such jobs
+once. If they are lost again, use "Re-run failed jobs" on the run. If CI then
+passes but Release does not start, start Release by hand with the merged commit
+as its `ref`: GitHub may not chain workflows from a re-run made by a workflow.
+
 Only publication has repository-content write permission. Post-publication jobs verify the
 public formula on macOS and Linux. Published assets and tags are never
 overwritten. The app is ad-hoc signed locally by Homebrew, not Apple-notarised.
