@@ -391,6 +391,15 @@ struct HubControlSettingsSection: View {
 
     // MARK: Control
 
+    private func exportMaySwitch(validated: Bool) -> Bool {
+        let draft: HubControlSettings = model.draft
+        return ExportRegulation.maySwitch(
+            isOn: draft.dynamicExportEnabled,
+            dynamicControl: draft.dynamicVoltageEnabled,
+            validated: validated
+        )
+    }
+
     @ViewBuilder
     private var controlForm: some View {
         let validated = model.state?.exportControlValidated ?? false
@@ -409,9 +418,7 @@ struct HubControlSettingsSection: View {
             .disabled(!model.draft.dynamicVoltageEnabled)
         // Turning export off is always allowed; turning it on needs the record.
         Toggle("Enable export regulation", isOn: $model.draft.dynamicExportEnabled)
-            .disabled(
-                !model.draft.dynamicVoltageEnabled || (!validated && !model.draft.dynamicExportEnabled)
-            )
+            .disabled(!exportMaySwitch(validated: validated))
         Text(
             validated
                 ? "Export register 43074 is validated for the hub's inverter."

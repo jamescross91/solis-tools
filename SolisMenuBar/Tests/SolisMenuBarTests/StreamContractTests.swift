@@ -75,6 +75,67 @@ final class StoredConfigurationTests: XCTestCase {
         XCTAssertEqual(configuration.exportHeadroomKw, 0)
         XCTAssertTrue(configuration.pvEnabled)
     }
+
+    /// The form used to write every edit straight to the preferences, so one
+    /// that was never saved, dynamic control included, took effect at the next
+    /// launch.
+    func testAnEditCountsOnlyOnceItIsSaved() throws {
+        let suite = try defaults(["host": "192.168.1.57"])
+        let before = try XCTUnwrap(MonitorConfiguration.stored(suite))
+        var draft = MonitorConfiguration.form(suite)
+        XCTAssertEqual(draft, before)
+        draft.host = " 192.168.1.58 "
+        draft.dynamicVoltageEnabled = true
+        XCTAssertEqual(MonitorConfiguration.stored(suite), before)
+
+        draft.save(suite)
+        let after = try XCTUnwrap(MonitorConfiguration.stored(suite))
+        XCTAssertEqual(after.host, "192.168.1.58")
+        XCTAssertTrue(after.dynamicVoltageEnabled)
+    }
+
+    /// Every field, each with a value that is neither its default nor
+    /// another's, so that a key left out or crossed with another shows.
+    func testEverySettingIsReadBackAsItWasSaved() throws {
+        let saved = MonitorConfiguration(
+            host: "logger.local", port: 503, slave: 2, interval: 3, slowInterval: 11,
+            idleInterval: 6, inverterMaxKw: 12, gridMaxKw: 24, pvEnabled: true,
+            dynamicVoltageEnabled: true, dynamicImportEnabled: false, dynamicExportEnabled: true,
+            minimumVoltage: 211, maximumVoltage: 251, voltageSafetyMargin: 1.6,
+            voltageDeadband: 0.8, maximumImportKw: 15, importHeadroomKw: 2.5,
+            exportHeadroomKw: 1.5, maximumExportKw: 9, siteExportPermissionKw: 8,
+            increaseStepW: 210, reductionStepW: 510, nearLimitReductionW: 1_010,
+            emergencyReductionW: 2_010, controlSettleTime: 5.5, controlActivationDelay: 6.5,
+            controlDeactivationDelay: 10.5, importActivationKw: 1.2, exportActivationKw: 0.6,
+            minimumWriteInterval: 7, hypervoltEnabled: true, evPriority: "ev",
+            hypervoltCredentialsPath: "/h.json", octopusEnabled: true,
+            octopusCredentialsPath: "/o.json"
+        )
+        let suite = try defaults([:])
+        XCTAssertEqual(MonitorConfiguration.form(suite).host, "")
+        saved.save(suite)
+        XCTAssertEqual(MonitorConfiguration.stored(suite), saved)
+    }
+
+    /// Off was refused once the logger's address changed, while the poller
+    /// refuses to start with it on and no validation record.
+    func testExportRegulationCanAlwaysBeSwitchedOffAndNeverOnWithoutARecord() {
+        for dynamicControl in [true, false] {
+            for validated in [true, false] {
+                XCTAssertTrue(
+                    ExportRegulation.maySwitch(
+                        isOn: true, dynamicControl: dynamicControl, validated: validated
+                    )
+                )
+                XCTAssertEqual(
+                    ExportRegulation.maySwitch(
+                        isOn: false, dynamicControl: dynamicControl, validated: validated
+                    ),
+                    dynamicControl && validated
+                )
+            }
+        }
+    }
 }
 
 final class HistoryBufferTests: XCTestCase {

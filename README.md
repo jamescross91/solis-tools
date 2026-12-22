@@ -82,13 +82,15 @@ The controller
 captures the live limit, verifies each FC06 write with FC03, suppresses duplicate
 writes and ownership-checks before restoring the baseline when regulation ends,
 on disable, or on orderly quit, provided telemetry is fresh and recovered.
-Control-setting changes, including disabling control, take effect when **Save
-and connect** is selected; changing a toggle alone does not stop the running
-poller. Export control becomes selectable only after the connected endpoint's
+Changes to the connection and control settings, including disabling control,
+are stored and take effect when **Save and connect** is selected; closing the
+settings without it discards them. Changing a toggle alone does not stop the
+running poller. Export control becomes selectable only after the connected endpoint's
 `43074` response has been validated live and the poller has loaded matching
 evidence. First enable dynamic control and select **Save and connect**; reopen
 Settings after a reading arrives to enable export regulation. Changing host,
-port or Modbus unit makes the evidence inapplicable and locks the setting.
+port or Modbus unit makes the evidence inapplicable: the setting can then be
+turned off but not on, and while it is on the poller will not start.
 
 The menu-bar app retains up to 24 hours of chart history at a 30-second display
 resolution, plus the last 30 minutes of voltage-control data at native polling

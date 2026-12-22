@@ -86,7 +86,8 @@ final class MonitorStore: ObservableObject {
     private var presence: (any HubPresenceWatching)?
     private var presenceTask: Task<Void, Never>?
     private var scanCompleted = false
-    private var activeConfiguration: MonitorConfiguration?
+    /// What the local poller was last started with.
+    private(set) var activeConfiguration: MonitorConfiguration?
     private var wantsLocalRun = false
     private var lastSuccessfulPolls = 0
     private var historyBuffer = HistoryBuffer()

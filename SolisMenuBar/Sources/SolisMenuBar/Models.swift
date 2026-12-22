@@ -222,14 +222,18 @@ struct MonitorConfiguration: Equatable, Sendable {
             .path
     }
 
-    /// Read the settings the dashboard stores, or nil if no host is set yet.
-    ///
-    /// The keys match DashboardView's @AppStorage so the launch path and the
-    /// settings form cannot drift apart.
+    /// The stored settings, or nil if no host is set yet.
     static func stored(_ defaults: UserDefaults = .standard) -> MonitorConfiguration? {
+        let configuration = form(defaults)
+        return configuration.host.isEmpty ? nil : configuration
+    }
+
+    /// What the settings form starts from: the stored settings, with the
+    /// default for each one never saved. Nothing the form then changes counts
+    /// until `save`.
+    static func form(_ defaults: UserDefaults = .standard) -> MonitorConfiguration {
         let host = (defaults.string(forKey: "host") ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !host.isEmpty else { return nil }
         let interval = max(0.5, defaults.object(forKey: "pollInterval") as? Double ?? 2)
         return MonitorConfiguration(
             host: host,
@@ -274,6 +278,56 @@ struct MonitorConfiguration: Equatable, Sendable {
             octopusEnabled: defaults.bool(forKey: "octopusEnabled"),
             octopusCredentialsPath: defaults.string(forKey: "octopusCredentialsPath") ?? ""
         )
+    }
+
+
+    /// Stores what the form holds, under the keys `form` reads.
+    func save(_ defaults: UserDefaults = .standard) {
+        defaults.set(host.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "host")
+        defaults.set(port, forKey: "port")
+        defaults.set(slave, forKey: "slave")
+        defaults.set(interval, forKey: "pollInterval")
+        defaults.set(slowInterval, forKey: "slowInterval")
+        defaults.set(idleInterval, forKey: "idlePollInterval")
+        defaults.set(inverterMaxKw, forKey: "inverterMaxKw")
+        defaults.set(gridMaxKw, forKey: "gridMaxKw")
+        defaults.set(pvEnabled, forKey: "pvEnabled")
+        defaults.set(dynamicVoltageEnabled, forKey: "dynamicVoltageEnabled")
+        defaults.set(dynamicImportEnabled, forKey: "dynamicImportEnabled")
+        defaults.set(dynamicExportEnabled, forKey: "dynamicExportEnabled")
+        defaults.set(minimumVoltage, forKey: "minimumVoltage")
+        defaults.set(maximumVoltage, forKey: "maximumVoltage")
+        defaults.set(voltageSafetyMargin, forKey: "voltageSafetyMargin")
+        defaults.set(voltageDeadband, forKey: "voltageDeadband")
+        defaults.set(maximumImportKw, forKey: "maximumImportKw")
+        defaults.set(importHeadroomKw, forKey: "importHeadroomKw")
+        defaults.set(exportHeadroomKw, forKey: "exportHeadroomKw")
+        defaults.set(maximumExportKw, forKey: "maximumExportKw")
+        defaults.set(siteExportPermissionKw, forKey: "siteExportPermissionKw")
+        defaults.set(increaseStepW, forKey: "increaseStepW")
+        defaults.set(reductionStepW, forKey: "reductionStepW")
+        defaults.set(nearLimitReductionW, forKey: "nearLimitReductionW")
+        defaults.set(emergencyReductionW, forKey: "emergencyReductionW")
+        defaults.set(controlSettleTime, forKey: "controlSettleTime")
+        defaults.set(controlActivationDelay, forKey: "controlActivationDelay")
+        defaults.set(controlDeactivationDelay, forKey: "controlDeactivationDelay")
+        defaults.set(importActivationKw, forKey: "importActivationKw")
+        defaults.set(exportActivationKw, forKey: "exportActivationKw")
+        defaults.set(minimumWriteInterval, forKey: "minimumWriteInterval")
+        defaults.set(hypervoltEnabled, forKey: "hypervoltEnabled")
+        defaults.set(evPriority, forKey: "evPriority")
+        defaults.set(hypervoltCredentialsPath, forKey: "hypervoltCredentialsPath")
+        defaults.set(octopusEnabled, forKey: "octopusEnabled")
+        defaults.set(octopusCredentialsPath, forKey: "octopusCredentialsPath")
+    }
+}
+
+/// When the export regulation switch may be moved. Off is always allowed: a
+/// change of address leaves the switch on with no validation record, and the
+/// poller then refuses to start until it is off. On needs the record.
+enum ExportRegulation {
+    static func maySwitch(isOn: Bool, dynamicControl: Bool, validated: Bool) -> Bool {
+        isOn || (dynamicControl && validated)
     }
 }
 
