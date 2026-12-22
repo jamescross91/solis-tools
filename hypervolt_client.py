@@ -34,6 +34,7 @@ import struct
 import time
 import urllib.parse
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -119,12 +120,18 @@ class HypervoltCredentials:
         )
         temporary = path.with_suffix(path.suffix + ".tmp")
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as destination:
-            destination.write(payload)
-            destination.flush()
-            # The token this replaces may already have been spent.
-            os.fsync(destination.fileno())
-        os.replace(temporary, path)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as destination:
+                destination.write(payload)
+                destination.flush()
+                # The token this replaces may already have been spent.
+                os.fsync(destination.fileno())
+            os.replace(temporary, path)
+        except OSError:
+            # A copy of the token under a name nobody will look for.
+            with suppress(OSError):
+                temporary.unlink()
+            raise
 
 
 @dataclass
@@ -415,7 +422,7 @@ class HypervoltClient:
                 "refresh_token": self.credentials.refresh_token,
             }
         ).encode("ascii")
-        response = self._token_request(body)
+        response = self.token_request(body)
         # First, whatever is wrong with the rest: the old token may be spent.
         # OAuth lets a server leave this out, meaning the old one still stands.
         refresh_token = response.get("refresh_token")
@@ -445,7 +452,9 @@ class HypervoltClient:
             return
         self._saved = current
 
-    def _token_request(self, body: bytes) -> dict[str, Any]:
+    def token_request(self, body: bytes) -> dict[str, Any]:
+        """Ask the login service for tokens. Its replies are never quoted: the
+        reason ends up in the stream and in the sign-in forms."""
         connection = self._http_connection(self.token_host, self.token_port)
         try:
             connection.request(
@@ -459,9 +468,11 @@ class HypervoltClient:
             )
             response = connection.getresponse()
             payload = response.read()
+            if response.status in (400, 401, 403):
+                raise HypervoltAuthError(f"Hypervolt login was refused (HTTP {response.status})")
             if response.status != 200:
                 raise HypervoltAuthError(
-                    f"Hypervolt login was refused (HTTP {response.status}): {payload[:200]!r}"
+                    f"Hypervolt's login service answered HTTP {response.status}"
                 )
             reply = json.loads(payload)
             if not isinstance(reply, dict):
@@ -473,9 +484,7 @@ class HypervoltClient:
             # HTTPException is a reply cut short or that is not HTTP at all.
             raise HypervoltAuthError(f"could not reach Hypervolt's login service: {exc}") from exc
         except ValueError as exc:
-            raise HypervoltAuthError(
-                f"Hypervolt's login service sent an unreadable reply: {exc}"
-            ) from exc
+            raise HypervoltAuthError("Hypervolt's login service sent an unreadable reply") from exc
         finally:
             connection.close()
 
@@ -635,6 +644,11 @@ class HypervoltClient:
             message = json.loads(text)
         except (ValueError, RecursionError):
             return
+        result = message.get("result") if isinstance(message, dict) else None
+        # Exactly the documented refusal. Any other message, an error included,
+        # may concern something this client does not use.
+        if isinstance(result, dict) and result.get("authenticated") is False:
+            raise HypervoltAuthError("Hypervolt refused the login")
         applied = False
         for update in self._updates(message):
             # A malformed value is ignored rather than stored, so a vendor
@@ -661,7 +675,8 @@ class HypervoltClient:
         charging state and current draw arrive here too, as `get.session`
         pushes; Hypervolt retired the separate session socket that used to
         carry them. Raises HypervoltProtocolError once the socket has gone
-        quiet for `silent_limit_s`, so the caller reconnects.
+        quiet for `silent_limit_s`, and HypervoltAuthError when the login was
+        refused, so the caller reconnects.
         """
         ws = self._sync_ws
         if ws is None:
@@ -676,6 +691,11 @@ class HypervoltClient:
                     break
                 self.heard = True
                 self._apply_message(text)
+        except HypervoltAuthError:
+            # As when it closes instead: a fresh token, after a wait.
+            self.heard = False
+            self._lost()
+            raise
         except HypervoltProtocolError:
             self._lost()
             raise

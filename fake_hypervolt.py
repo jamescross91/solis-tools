@@ -114,6 +114,8 @@ class FakeHypervoltCloud:
         self.raw_replies: dict[str, bytes] = {}
         # Accept the websocket, then close it on the first message.
         self.close_after_login = False
+        # Say that the login is refused, then answer only pings.
+        self.refuse_login = False
         self.token_requests: list[dict[str, str]] = []
         self.applied: list[dict[str, object]] = []
         self._lock = threading.Lock()
@@ -338,7 +340,20 @@ class FakeHypervoltCloud:
         except json.JSONDecodeError:
             return
         method = message.get("method")
-        if method == "login":
+        if method == "login" or self.refuse_login:
+            if method == "login":
+                _send_ws_frame(
+                    connection,
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": message.get("id", 0),
+                            "result": {"authenticated": not self.refuse_login},
+                        }
+                    ),
+                )
+            if self.refuse_login:
+                return
             # Hypervolt pushes the live session straight after login.
             _send_ws_frame(connection, self._session_message())
             return

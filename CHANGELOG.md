@@ -42,6 +42,15 @@ versioning](https://semver.org/spec/v2.0.0.html).
   Octopus, not when the monitor last read the hub's file, and the hub's error is
   passed on at once instead of after 15 minutes. An unchanged plan is no longer
   sent again every 15 seconds.
+- `hypervolt-login` and `octopus-login` always say why they failed. With no
+  internet, an unusable reply, a folder that cannot be written or nothing typed
+  they could end in a traceback, and the sign-in forms then said only that the
+  sign-in had failed, as if the password were wrong.
+- A Hypervolt login that is refused without the connection being closed is
+  reported and tried again with a growing delay. The charger showed as connected,
+  with no readings and no error.
+- A Hypervolt login service that is failing is no longer reported as having
+  refused the login.
 - A limit the controller has changed always goes back to the household's own,
   or the monitor says that it has not. It could be left reduced for good after
   a sample that arrived a little late, an emergency on the other limit, one

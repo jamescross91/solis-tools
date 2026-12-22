@@ -27,9 +27,24 @@ from __future__ import annotations
 import argparse
 import getpass
 import sys
+import urllib.parse
 from pathlib import Path
+from typing import NoReturn
 
-from hypervolt_client import HypervoltAuthError, HypervoltClient, HypervoltCredentials
+from hypervolt_client import (
+    HypervoltAuthError,
+    HypervoltClient,
+    HypervoltCredentials,
+    HypervoltError,
+)
+
+
+class LoginParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        # argparse puts the program's name first, and the sign-in forms look
+        # for a line that starts with "error: ".
+        self.print_usage(sys.stderr)
+        self.exit(2, f"error: {message}\n")
 
 
 def login(
@@ -41,10 +56,6 @@ def login(
     token_port: int = 443,
     use_tls: bool = True,
 ) -> HypervoltCredentials:
-    import http.client
-    import json
-    import urllib.parse
-
     body = urllib.parse.urlencode(
         {
             "client_id": "home-assistant",
@@ -54,26 +65,17 @@ def login(
             "password": password,
         }
     ).encode("ascii")
-    connection_cls = http.client.HTTPSConnection if use_tls else http.client.HTTPConnection
-    connection = connection_cls(token_host, token_port, timeout=timeout)
-    try:
-        connection.request(
-            "POST",
-            "/realms/retail-customers/protocol/openid-connect/token",
-            body=body,
-            headers={
-                "Content-Type": "application/x-www-form-urlencoded",
-                "User-Agent": "solis-tools-hypervolt-client/1",
-            },
-        )
-        response = connection.getresponse()
-        payload = response.read()
-        if response.status != 200:
-            raise HypervoltAuthError(f"Hypervolt login was refused (HTTP {response.status})")
-        token = json.loads(payload)
-    finally:
-        connection.close()
-    return HypervoltCredentials(refresh_token=token["refresh_token"])
+    client = HypervoltClient(
+        HypervoltCredentials(refresh_token=""),
+        timeout=timeout,
+        token_host=token_host,
+        token_port=token_port,
+        use_tls=use_tls,
+    )
+    refresh_token = client.token_request(body).get("refresh_token")
+    if not isinstance(refresh_token, str) or not refresh_token:
+        raise HypervoltAuthError("Hypervolt's login service sent a reply without a usable token")
+    return HypervoltCredentials(refresh_token=refresh_token)
 
 
 def credentials_path(value: str) -> Path:
@@ -88,9 +90,23 @@ def credentials_path(value: str) -> Path:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
-    )
+    """However this ends, the reason is the last line, starting "error: "."""
+    try:
+        return sign_in()
+    except KeyboardInterrupt:
+        print("\nerror: cancelled", file=sys.stderr)
+        return 130
+    except EOFError:
+        print("\nerror: no password was typed", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        # Only the kind: the text of a surprise could quote the password.
+        print(f"error: unexpected {type(exc).__name__}; nothing was saved", file=sys.stderr)
+        return 1
+
+
+def sign_in() -> int:
+    parser = LoginParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
         "--credentials",
         type=credentials_path,
@@ -129,10 +145,17 @@ def main() -> int:
             api_port=args.api_port,
             use_tls=not args.insecure,
         ).discover_charger_id()
-    except HypervoltAuthError as exc:
+    except HypervoltError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    credentials.save(args.credentials)
+    try:
+        credentials.save(args.credentials)
+    except OSError as exc:
+        print(
+            f"error: cannot write {args.credentials}: {exc.strerror or type(exc).__name__}",
+            file=sys.stderr,
+        )
+        return 1
     print(
         f"Saved a Hypervolt refresh token for charger {credentials.charger_id} to {args.credentials}"
     )

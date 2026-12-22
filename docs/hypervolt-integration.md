@@ -89,7 +89,11 @@ Stopping does not wait for an attempt: it closes its own connection when it ends
 A connection that has worked and then drops is replaced at once. Failed attempts,
 and connections the cloud closes before sending anything, back off from 1 s to
 60 s. In the second case the access token is fetched again too, as it may be what
-was refused. Any reply the client cannot use, such as one cut short or without
+was refused. So is a login answered with `{"result": {"authenticated": false}}`,
+which leaves the socket open and answering pings: the charger showed as connected,
+with no readings and no error. That reply is the one the Home Assistant integration
+documents; nobody has seen it from a real charger. No other message ends a
+connection, one with an error included. Any reply the client cannot use, such as one cut short or without
 the expected fields, is a `HypervoltError` and so only another failed attempt.
 
 `HypervoltState.is_charging(now, stale_age_s)` is deliberately fail-closed:
@@ -290,7 +294,7 @@ subprocess is launched.
 
 `fake_hypervolt.py` serves the token endpoint, the discovery endpoint and
 both WebSockets on one local port, with a `set_charging()` test driver method
-and a `refuse_tokens` flag for auth-failure scenarios. `HypervoltClient`
+and `refuse_tokens` and `refuse_login` flags for auth-failure scenarios. `HypervoltClient`
 accepts host/port/TLS overrides specifically so tests can redirect it there
 instead of `kc.prod.hypervolt.co.uk` / `api.hypervolt.co.uk`; `solis_poll.py`
 exposes the same overrides as hidden CLI flags for the end-to-end tests.
@@ -325,7 +329,10 @@ reading the credentials file's `charger_id` to show whether an account is
 already signed in). `HypervoltLoginRunner` drives `hypervolt-login` as a
 one-shot subprocess exactly as described in "Credentials" above, and reports
 success or failure by parsing that process's stdout/stderr rather than
-duplicating any auth logic in Swift. `ExecutableLocator` is shared with
+duplicating any auth logic in Swift. Every failure ends with a line that starts
+with `error: `, which is what the form shows: a refused password, a service that
+cannot be reached or a folder that cannot be written. The service's own reply is
+never quoted. `ExecutableLocator` is shared with
 `MonitorStore`'s own `solis-poll` lookup, since Homebrew installs both
 commands into the same `bin` directory.
 

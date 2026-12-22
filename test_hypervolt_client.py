@@ -8,6 +8,7 @@ test_end_to_end.py plays for fake_inverter.py.
 
 from __future__ import annotations
 
+import json
 import tempfile
 import time
 import unittest
@@ -22,6 +23,7 @@ from hypervolt_client import (
     HypervoltError,
     HypervoltProtocolError,
 )
+from solis_poll import HypervoltCurrentActuator, HypervoltLink
 
 
 def make_client(fake: FakeHypervoltCloud, **overrides) -> HypervoltClient:
@@ -227,15 +229,28 @@ class ClientLifecycleTests(unittest.TestCase):
         with FakeHypervoltCloud() as fake:
             fake.refuse_tokens = True
             client = make_client(fake)
-            with self.assertRaises(HypervoltAuthError):
+            with self.assertRaises(HypervoltAuthError) as raised:
                 client.connect()
+        # Not a network fault, although the exception is an OSError.
+        self.assertTrue(str(raised.exception).startswith("Hypervolt login was refused (HTTP 401)"))
+        self.assertNotIn("could not reach", str(raised.exception))
 
     def test_an_account_with_no_chargers_fails_closed(self):
         with FakeHypervoltCloud() as fake:
             fake.charger_id = ""
             client = make_client(fake)
-            with self.assertRaises(HypervoltAuthError):
+            with self.assertRaisesRegex(HypervoltAuthError, "^this Hypervolt account has no"):
                 client.connect()
+
+    def test_a_login_service_that_is_failing_has_not_refused_anyone(self):
+        with FakeHypervoltCloud() as fake:
+            fake.raw_replies["token"] = (
+                b"HTTP/1.1 503 Down\r\nContent-Length: 12\r\n\r\n<html>secret"
+            )
+            with self.assertRaisesRegex(HypervoltAuthError, "answered HTTP 503") as raised:
+                make_client(fake).connect()
+        self.assertNotIn("refused", str(raised.exception))
+        self.assertNotIn("secret", str(raised.exception))
 
 
 def http_reply(body: bytes, length: int | None = None) -> bytes:
@@ -366,7 +381,103 @@ class SavingTests(unittest.TestCase):
             self.assertEqual(len(fake.token_requests), 2)
 
 
+class RefusedLoginTests(unittest.TestCase):
+    def poll_for(self, client: HypervoltClient, seconds: float = 2) -> None:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            client.poll()
+            time.sleep(0.01)
+
+    def test_a_refused_login_ends_the_connection(self):
+        """The socket stays open and answers pings, so the charger showed as
+        connected, with no readings and no error, for good."""
+        with FakeHypervoltCloud() as fake:
+            fake.refuse_login = True
+            client = make_client(fake)
+            self.addCleanup(client.close)
+            client.connect()
+            with self.assertRaisesRegex(HypervoltAuthError, "refused the login"):
+                self.poll_for(client)
+            self.assertFalse(client.state.connected)
+            # So that the poller waits before it tries again.
+            self.assertFalse(client.heard)
+            fake.refuse_login = False
+            client.connect()
+            # The access token was what was refused.
+            self.assertEqual(len(fake.token_requests), 2)
+
+    def test_no_other_message_ends_a_working_connection(self):
+        with FakeHypervoltCloud() as fake:
+            client = make_client(fake)
+            self.addCleanup(client.close)
+            client.connect()
+            for message in (
+                {"id": 0, "result": {"authenticated": True}},
+                {"id": 0, "result": {}},
+                {"id": 0, "result": {"authenticated": None}},
+                {"id": 0, "result": {"authenticated": "false"}},
+                {"id": 0, "result": [{"authenticated": False}]},
+                {"method": "x", "params": {"authenticated": False}},
+                {"authenticated": False},
+                {"id": "1", "error": {"code": 409, "error": "Concurrent modifications"}},
+                {"id": "1", "error": "schedules.get not allowed"},
+                {"something": "new"},
+            ):
+                body = json.dumps(message).encode()
+                fake.send_raw(b"\x81" + bytes([len(body)]) + body)
+            self.poll_for(client, 0.3)
+            self.assertTrue(client.state.connected)
+            self.assertEqual(client.state.max_current_ma, 32000)
+
+    def test_the_poller_waits_longer_after_each_refused_login(self):
+        """A refusal arrives after the connection has been made, so signing in
+        again at once would ask for a token on every cycle."""
+        with FakeHypervoltCloud() as fake:
+            fake.refuse_login = True
+            client = make_client(fake)
+            actuator = HypervoltCurrentActuator(client, 6, 32, 5)
+            link = HypervoltLink(client, actuator)
+            self.addCleanup(link.close)
+            now, sign_ins, errors = 0.0, [], set()
+            deadline = time.monotonic() + 10
+            while len(sign_ins) < 4 and time.monotonic() < deadline:
+                before = len(fake.token_requests)
+                link.poll(now)
+                while link.connecting and link.outcome.empty():
+                    time.sleep(0.005)
+                if len(fake.token_requests) > before:
+                    sign_ins.append(now)
+                if actuator.last_error:
+                    errors.add(actuator.last_error)
+                time.sleep(0.02)
+                now += 0.25
+            gaps = [b - a for a, b in zip(sign_ins, sign_ins[1:], strict=False)]
+            self.assertEqual(len(gaps), 3)
+            for gap, least in zip(gaps, (1, 2, 4), strict=True):
+                self.assertGreaterEqual(gap, least)
+            self.assertEqual(errors, {"Hypervolt refused the login"})
+
+
 class TelemetryAndControlTests(unittest.TestCase):
+    def test_one_poll_reads_everything_that_is_waiting(self):
+        """A pong read as "nothing more", so newer readings waited a cycle."""
+        with FakeHypervoltCloud() as fake:
+            client = make_client(fake)
+            self.addCleanup(client.close)
+            client.connect()
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and client.state.max_current_ma is None:
+                client.poll()
+                time.sleep(0.01)
+            pong, ping = b"\x8a\x00", b"\x89\x00"
+            for charging in (b"true", b"false"):
+                body = b'{"params": {"charging": ' + charging + b"}}"
+                frame = b"\x81" + bytes([len(body)]) + body
+                fake.send_raw(pong + ping + pong + frame)
+                time.sleep(0.1)
+                client.poll()
+                self.assertEqual(client.state.charging, charging == b"true")
+
     def test_half_a_message_does_not_hold_up_the_caller(self):
         with FakeHypervoltCloud() as fake:
             client = make_client(fake)

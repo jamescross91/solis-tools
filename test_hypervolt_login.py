@@ -10,9 +10,11 @@ pinned here rather than only proven by running the app.
 from __future__ import annotations
 
 import json
+import socket
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -28,6 +30,7 @@ def run_login(
     *,
     password: str = "hunter2",
     email: str = "driver@example.com",
+    stdin: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
@@ -47,7 +50,10 @@ def run_login(
             str(fake.port),
             "--insecure",
         ],
-        input=password + "\n",
+        input=password + "\n" if stdin is None else stdin,
+        errors="surrogateescape",
+        # As the hub runs it: no terminal for getpass to prefer to stdin.
+        start_new_session=True,
         capture_output=True,
         text=True,
         timeout=TIMEOUT,
@@ -81,6 +87,44 @@ class HypervoltLoginTests(unittest.TestCase):
             self.assertEqual(process.returncode, 1)
             self.assertIn("error: Hypervolt login was refused", process.stderr)
             self.assertFalse(credentials_path.exists())
+
+    def test_every_failure_ends_with_an_error_line(self):
+        """The sign-in forms show the last line that starts with `error: `,
+        and without one they could only say that it had failed."""
+        with tempfile.TemporaryDirectory() as directory, FakeHypervoltCloud() as fake:
+            file = Path(directory) / "file"
+            file.write_text("")
+            good = Path(directory) / "hypervolt.json"
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                closed = types.SimpleNamespace(port=probe.getsockname()[1])
+            unusable = FakeHypervoltCloud()
+            unusable.raw_replies["token"] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+            down = FakeHypervoltCloud()
+            down.raw_replies["token"] = b"HTTP/1.1 502 Bad\r\nContent-Length: 0\r\n\r\n"
+            empty = FakeHypervoltCloud(charger_id="")
+            with unusable, down, empty:
+                for name, result, wanted in (
+                    ("offline", run_login(closed, good), "could not reach"),
+                    ("unusable", run_login(unusable, good), "without a usable token"),
+                    ("down", run_login(down, good), "answered HTTP 502"),
+                    ("no charger", run_login(empty, good), "has no chargers"),
+                    ("save", run_login(fake, file / "hypervolt.json"), "cannot write"),
+                    ("folder", run_login(fake, Path(directory)), "cannot write"),
+                    ("token as path", run_login(fake, Path("eyJx")), "not a file path"),
+                    ("nothing typed", run_login(fake, good, stdin=""), "typed"),
+                    ("not text", run_login(fake, good, stdin="hunter2\udcff\n"), "unexpected"),
+                ):
+                    with self.subTest(name):
+                        self.assertNotEqual(result.returncode, 0)
+                        last = result.stderr.splitlines()[-1]
+                        self.assertTrue(last.startswith("error: "), result.stderr)
+                        self.assertIn(wanted, last)
+                        self.assertNotIn("Traceback", result.stderr)
+                        self.assertNotIn("hunter2", result.stdout + result.stderr)
+            self.assertFalse(good.exists())
+            # Nor is the token left behind under another name.
+            self.assertFalse(Path(f"{directory}.tmp").exists())
 
     def test_missing_password_is_rejected_before_any_network_call(self):
         with tempfile.TemporaryDirectory() as directory, FakeHypervoltCloud() as fake:
