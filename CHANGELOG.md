@@ -28,6 +28,9 @@ versioning](https://semver.org/spec/v2.0.0.html).
 - An Octopus rate limit is waited out for longer each time, up to 15 minutes, and
   the plan already read is used meanwhile.
 
+- The terminal dashboard redraws its history graphs every ten seconds once it has
+  many samples, instead of reading all of them again for every frame. With six
+  hours kept that was nearly all of its work.
 - The voltage history is kept in SQLite's write-ahead mode. Each limit change cost
   four waits for the disk on the control loop for the history alone, and now
   almost none; the recovery journal still waits for every write. An existing file is

@@ -35,7 +35,7 @@ crash journal, so safety behaviour can be tested with deterministic samples.
 | Register map | `INVERTER_FAULTS`, `STATUS_LABELS`, the `*_SPANS` on `SolisClient` and the addresses inside `_decode_slow` / `_complete_poll` |
 | Client | `SolisClient` — connect, read, decode, range-check |
 | Recording | `Recorder` — CSV/JSONL append, bounded history restore |
-| Presentation | `render`, `sparkline`, `bar`, `fit`, `Palette` |
+| Presentation | `render`, `HistoryGraphs`, `sparkline`, `bar`, `fit`, `Palette` |
 | Interfaces | `parse_args`, `print_once`, `stream_payload`, `main` |
 | Voltage control | Typed actuators, baseline ownership, SQLite minute history and event log |
 | Hypervolt | `hypervolt_client.py` — cloud auth and WebSocket transport for the EV charger, independent of Modbus |

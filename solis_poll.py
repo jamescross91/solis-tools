@@ -3386,6 +3386,54 @@ def health_variants(age: float, health: ConnectionHealth) -> list[str]:
     ]
 
 
+class HistoryGraphs:
+    """The dashboard's history rows, not redrawn when nothing in them can show.
+
+    With six hours kept, reading every sample again for every frame was nearly
+    all of the dashboard's work, on the thread that polls and controls. A column
+    then covers minutes, so the rows are kept for `refresh_s`. While there are
+    fewer than `few` samples each still shows, and drawing them costs little.
+    """
+
+    refresh_s = 10.0
+    few = 2000
+
+    def __init__(self) -> None:
+        self.kept: list[str] = []
+        self.kept_for: tuple[int, bool] | None = None
+        self.drawn_at = -math.inf
+
+    def rows(
+        self, history: deque[tuple[float, Reading]], pv: bool, width: int, palette: Palette
+    ) -> list[str]:
+        now = time.monotonic()
+        if (
+            len(history) < self.few
+            or self.kept_for != (width, pv)
+            or now - self.drawn_at >= self.refresh_s
+        ):
+            self.kept = self._draw([item for _, item in history], pv, width, palette)
+            self.kept_for = (width, pv)
+            self.drawn_at = now
+        return self.kept
+
+    @staticmethod
+    def _draw(readings: list[Reading], pv: bool, width: int, palette: Palette) -> list[str]:
+        generation = [item.pv_kw for item in readings if item.pv_kw is not None] if pv else []
+        series: list[tuple[str, list[float], str, str, int]] = [
+            ("Voltage", [item.voltage for item in readings], "V", "1;36", 1),
+            ("Inv temp", [item.inverter_temperature_c for item in readings], "°C", "1;33", 1),
+            *([("PV", generation, "kW", "1;32", 2)] if pv else []),
+            ("House load", [item.house_load_kw for item in readings], "kW", "1;35", 2),
+            ("Battery", [battery_flow(item) for item in readings], "kW", "1;34", 2),
+            ("Grid", [item.grid_kw for item in readings], "kW", "1;33", 2),
+        ]
+        return [
+            history_row(label, values, width, unit, palette, colour, decimals)
+            for label, values, unit, colour, decimals in series
+        ]
+
+
 def render(
     reading: Reading,
     device: DeviceInfo,
@@ -3395,6 +3443,7 @@ def render(
     error: str | None,
     history: deque[tuple[float, Reading]],
     started_at: float,
+    graphs: HistoryGraphs | None = None,
 ) -> str:
     columns = shutil.get_terminal_size(fallback=(100, 30)).columns
     chart_width = max(12, min(42, columns - 47))
@@ -3402,7 +3451,6 @@ def render(
     line = "─" * max(30, min(columns - 1, 96))
     timestamp = datetime.now().strftime("%H:%M:%S")
     now = time.time()
-    history_readings = [item for _, item in history]
     battery_colour = "1;32" if reading.battery_status == "Discharging" else "1;34"
     grid_colour = "1;36" if reading.grid_status == "Exporting" else "1;33"
     status_is_bad = (
@@ -3452,65 +3500,7 @@ def render(
             f" Grid           {abs(reading.grid_kw):6.2f} kW  {bar(reading.grid_kw, args.grid_max_kw, chart_width, palette, grid_colour)} {palette.apply(grid_colour, reading.grid_status) if reading.grid_status != 'Idle' else palette.dim('Idle')}",
             line,
             f" {palette.title('HISTORY')}  {palette.dim(f'{history_window_label(history, started_at, now)} · 6h maximum')}",
-            history_row(
-                "Voltage",
-                [item.voltage for item in history_readings],
-                history_width,
-                "V",
-                palette,
-                "1;36",
-            ),
-            history_row(
-                "Inv temp",
-                [item.inverter_temperature_c for item in history_readings],
-                history_width,
-                "°C",
-                palette,
-                "1;33",
-            ),
-        ]
-    )
-    if args.pv:
-        rows.append(
-            history_row(
-                "PV",
-                [item.pv_kw for item in history_readings if item.pv_kw is not None],
-                history_width,
-                "kW",
-                palette,
-                "1;32",
-                2,
-            )
-        )
-    rows.extend(
-        [
-            history_row(
-                "House load",
-                [item.house_load_kw for item in history_readings],
-                history_width,
-                "kW",
-                palette,
-                "1;35",
-                2,
-            ),
-            history_row(
-                "Battery",
-                [battery_flow(item) for item in history_readings],
-                history_width,
-                "kW",
-                palette,
-                "1;34",
-                2,
-            ),
-            history_row(
-                "Grid",
-                [item.grid_kw for item in history_readings],
-                history_width,
-                "kW",
-                palette,
-                "1;33",
-                2,
-            ),
+            *(graphs or HistoryGraphs()).rows(history, args.pv, history_width, palette),
             line,
         ]
     )
@@ -4107,6 +4097,7 @@ def main() -> int:
     health = ConnectionHealth()
     started_at = time.time()
     history: deque[tuple[float, Reading]] = deque()
+    history_graphs = HistoryGraphs()
     voltage_runtime: VoltageControlRuntime | None = None
     control_journal: Path | None = None
     reconnect_attempt = 0
@@ -4401,7 +4392,15 @@ def main() -> int:
                     attention.ev_priority_request = None
                 continue
             output = render(
-                last_reading, device, health, args, palette, last_error, history, started_at
+                last_reading,
+                device,
+                health,
+                args,
+                palette,
+                last_error,
+                history,
+                started_at,
+                history_graphs,
             )
             print(("\033[H\033[2J" if dashboard else "") + output, flush=True)
             time.sleep(args.interval)

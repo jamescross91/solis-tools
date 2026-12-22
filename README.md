@@ -567,7 +567,7 @@ After a transient communication failure, the dashboard retains the last good rea
 
 ## History graphs and polling
 
-Successful readings are kept for a maximum of six hours. The graphs downsample retained readings to the terminal width and show the observed minimum and maximum.
+Successful readings are kept for a maximum of six hours. The graphs downsample retained readings to the terminal width and show the observed minimum and maximum. Once there are 2000 of them the graphs are redrawn every ten seconds, by when a column covers longer than that; the live readings above them still change with every sample.
 
 The standard graphs are:
 

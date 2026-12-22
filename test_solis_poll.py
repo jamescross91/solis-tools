@@ -4,9 +4,12 @@ import sys
 import tempfile
 import time
 import unittest
+from collections import deque
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from pymodbus.exceptions import ModbusException
 
@@ -17,7 +20,9 @@ from solis_poll import (
     AttentionChannel,
     ConnectionHealth,
     DeviceInfo,
+    HistoryGraphs,
     ModbusResponseError,
+    Palette,
     Reading,
     Recorder,
     RecordingError,
@@ -26,6 +31,7 @@ from solis_poll import (
     decode_inverter_faults,
     decode_inverter_status,
     reading_from_record,
+    render,
     sparkline,
     stream_payload,
 )
@@ -195,6 +201,83 @@ class DecoderTests(unittest.TestCase):
         self.assertIsNone(channel.descriptor)
         self.assertTrue(channel.attention)
         stream.close()
+
+
+class DashboardTests(unittest.TestCase):
+    def reading(self, voltage: float) -> Reading:
+        return Reading(
+            voltage, 30.0, 3, "Generating", 50, 1.0, 1.0, "Charging", -1.0, "Importing", pv_kw=2.0
+        )
+
+    def frame(
+        self,
+        history: deque[tuple[float, Reading]],
+        graphs: HistoryGraphs | None,
+        columns: int = 100,
+        pv: bool = True,
+    ) -> tuple[str, int]:
+        """The history rows as drawn, and how many graphs were worked out."""
+        args = SimpleNamespace(
+            host="h",
+            port=502,
+            slave=1,
+            pv=pv,
+            inverter_max_kw=10,
+            grid_max_kw=10,
+            interval=0.5,
+            slow_interval=10,
+            csv=None,
+            jsonl=None,
+        )
+        with (
+            patch(
+                "solis_poll.shutil.get_terminal_size", return_value=SimpleNamespace(columns=columns)
+            ),
+            patch("solis_poll.sparkline", side_effect=sparkline) as drawn,
+        ):
+            text = render(
+                history[-1][1],
+                DeviceInfo(20, 101, 202, 301, 2001, True),
+                ConnectionHealth(),
+                args,
+                Palette(True),
+                None,
+                history,
+                time.time(),
+                graphs,
+            )
+        rows = text.split("HISTORY")[1].splitlines()[1:]
+        return "\n".join(rows[: 6 if pv else 5]), drawn.call_count
+
+    def test_a_long_history_is_not_read_again_for_every_frame(self):
+        history = deque((float(n), self.reading(230 + n % 7)) for n in range(5000))
+        graphs = HistoryGraphs()
+        first, drawn = self.frame(history, graphs)
+        self.assertEqual(drawn, 6)
+        self.assertEqual(first, self.frame(history, None)[0])
+        history.append((5000.0, self.reading(400)))
+        self.assertEqual(self.frame(history, graphs), (first, 0))
+        # Every reading shows in the end.
+        graphs.drawn_at -= graphs.refresh_s
+        later, drawn = self.frame(history, graphs)
+        self.assertEqual(drawn, 6)
+        self.assertIn("400.0 V", later)
+
+    def test_a_resized_terminal_is_redrawn_at_once(self):
+        history = deque((float(n), self.reading(230)) for n in range(5000))
+        graphs = HistoryGraphs()
+        self.frame(history, graphs)
+        for columns, pv in ((60, True), (60, False)):
+            text, drawn = self.frame(history, graphs, columns, pv)
+            self.assertGreater(drawn, 0)
+            self.assertEqual(text, self.frame(history, None, columns, pv)[0])
+
+    def test_a_short_history_shows_every_sample(self):
+        history = deque([(0.0, self.reading(230))])
+        graphs = HistoryGraphs()
+        for voltage in (231, 239, 251):
+            history.append((1.0, self.reading(voltage)))
+            self.assertIn(f"{voltage:.1f} V", self.frame(history, graphs)[0])
 
 
 class ModbusPollingTests(unittest.TestCase):
