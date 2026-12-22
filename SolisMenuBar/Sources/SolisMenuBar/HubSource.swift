@@ -100,11 +100,9 @@ final class HubSource: TelemetrySource {
     /// the hub there has proved itself.
     private func learn(from hello: HubHello) {
         HubSettingsStore.learn(hubID: hello.hubId, publicURL: hello.publicUrl)
-        var updated = connection
-        updated.preferredHubID = hello.hubId.isEmpty ? connection.preferredHubID : hello.hubId
-        if let url = hello.publicUrl.flatMap(HubURLInput.remote) {
-            updated.learnedRemoteURL = url
-        }
+        let updated = HubSettingsStore.learned(
+            connection, hubID: hello.hubId, publicURL: hello.publicUrl
+        )
         guard updated != connection else { return }
         connection = updated
         Task { await refreshEndpoints() }

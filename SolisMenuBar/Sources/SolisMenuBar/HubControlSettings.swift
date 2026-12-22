@@ -35,6 +35,9 @@ struct HubAdminTarget: Equatable {
 final class HubControlModel: ObservableObject {
     enum LoadState: Equatable {
         case idle
+        /// Known only by its Bonjour advertisement, which has not yet given an
+        /// address.
+        case searching
         case loading
         case loaded
         case failed(String)
@@ -76,6 +79,14 @@ final class HubControlModel: ObservableObject {
         return draft != state.settings
     }
 
+    /// A running poller takes a new EV priority without a restart, from a hub
+    /// and poller recent enough; anything else restarts it.
+    var changesOnlyEVPriority: Bool {
+        guard hasChanges, var settings = state?.settings else { return false }
+        settings.evPriority = draft.evPriority
+        return settings == draft
+    }
+
     var endpointLabel: String? {
         client.map { $0.endpoint.kind.label }
     }
@@ -92,10 +103,28 @@ final class HubControlModel: ObservableObject {
         await load(from: target)
     }
 
+    /// The hub's address was found or has moved. Only while there is nothing
+    /// loaded: settings on screen may hold an edit, and a new address is not a
+    /// new hub.
+    func addressesFound(for target: HubAdminTarget?) async {
+        switch loadState {
+        case .searching, .failed:
+            guard let target, !target.candidates.isEmpty else { return }
+            await load(from: target)
+        case .idle, .loading, .loaded:
+            return
+        }
+    }
+
     func load(from target: HubAdminTarget?) async {
         guard let target else {
             forget()
             loadState = .failed("Enter the hub address and token above first.")
+            return
+        }
+        guard !target.candidates.isEmpty else {
+            forget()
+            loadState = .searching
             return
         }
         generation += 1
@@ -145,6 +174,7 @@ final class HubControlModel: ObservableObject {
     func apply(for target: HubAdminTarget?) async {
         guard let client = client(for: target, fail: { applyState = .failed($0) }) else { return }
         let settings = draft
+        let changed = hasChanges
         let mine = generation
         applyState = .running
         do {
@@ -152,11 +182,7 @@ final class HubControlModel: ObservableObject {
             guard mine == generation else { return }
             self.state = state
             draft = state.settings
-            applyState = .succeeded(
-                state.restarted == true
-                    ? "Saved. The hub's poller is restoring the inverter's limits and restarting with these settings."
-                    : "Saved. The hub was already running these settings."
-            )
+            applyState = .succeeded(Self.confirmation(state, changed: changed))
         } catch {
             guard mine == generation else { return }
             applyState = .failed(error.localizedDescription)
@@ -220,6 +246,16 @@ final class HubControlModel: ObservableObject {
         draft = edited ?? updated.settings
     }
 
+    private static func confirmation(_ state: HubSettingsState, changed: Bool) -> String {
+        if state.restarted == true {
+            return "Saved. The hub's poller is restoring the inverter's limits and restarting with these settings."
+        }
+        // Not "now in use": with voltage control off a change is only saved.
+        return changed
+            ? "Saved. No restart was needed."
+            : "Saved. The hub was already running these settings."
+    }
+
     private static func confirmation(_ state: HubSettingsState, service: String) -> String {
         let restart = state.restarted == true ? " The hub's poller is restarting to use it." : ""
         return "Signed in to \(service) on the hub.\(restart)"
@@ -272,6 +308,9 @@ struct HubControlSettingsSection: View {
                     ProgressView("Reading the hub's settings")
                         .controlSize(.small)
                 }
+            case .searching:
+                ProgressView("Looking for the hub on this network")
+                    .controlSize(.small)
             case let .failed(message):
                 Label(message, systemImage: "exclamationmark.triangle")
                     .font(.caption)
@@ -295,22 +334,46 @@ struct HubControlSettingsSection: View {
             guard !Task.isCancelled else { return }
             await model.targetChanged(to: hubSettings.adminTarget)
         }
+        // An address Bonjour has found since. Not the typed ones: those are
+        // the hub in the form, which the task above follows.
+        .task(id: discoveredAddresses) {
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !Task.isCancelled else { return }
+            await model.addressesFound(for: hubSettings.adminTarget)
+        }
         .confirmationDialog(
             "Apply these settings to the hub?",
             isPresented: $confirmingApply,
             titleVisibility: .visible
         ) {
-            Button("Apply and restart the hub's poller") {
+            Button(applyLabel) {
                 let target = hubSettings.adminTarget
                 Task { await model.apply(for: target) }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(
-                "The hub's poller stops, restores the inverter's limits, then starts again with "
-                    + "these settings. Voltage control pauses for a few seconds while it does."
-            )
+            Text(applyWarning)
         }
+    }
+
+    private var discoveredAddresses: [URL?] {
+        let hubs: [DiscoveredHub] = hubSettings.discovered
+        return hubs.map(\.url)
+    }
+
+    private var applyLabel: String {
+        let priorityOnly: Bool = model.changesOnlyEVPriority
+        return priorityOnly ? "Apply" : "Apply and restart the hub's poller"
+    }
+
+    private var applyWarning: String {
+        let priorityOnly: Bool = model.changesOnlyEVPriority
+        let restart = "The hub's poller stops, restores the inverter's limits, then starts again with "
+            + "these settings. Voltage control pauses for a few seconds while it does."
+        return priorityOnly
+            ? "The hub's poller takes up a new EV priority while it runs. An older one has to restart "
+                + "for it, which pauses voltage control for a few seconds."
+            : restart
     }
 
     private var header: some View {

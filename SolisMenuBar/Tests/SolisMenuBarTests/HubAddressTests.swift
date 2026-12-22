@@ -62,6 +62,48 @@ final class HubAddressTests: XCTestCase {
         XCTAssertNil(HubSettingsStore.connectionSettings(defaults).learnedRemoteURL)
     }
 
+    /// The new hub's token would otherwise be sent to the old hub's public
+    /// address whenever the new one could not be reached.
+    func testAnotherHubsPublicAddressIsForgotten() {
+        defaults.set("raspberrypi.local", forKey: HubSettingsStore.addressKey)
+        HubSettingsStore.learn(hubID: "hub-1", publicURL: "https://pi.tail1.ts.net", defaults)
+        // An older hub that never sends an address is still the same hub.
+        HubSettingsStore.learn(hubID: "hub-1", publicURL: nil, defaults)
+        let known = HubSettingsStore.connectionSettings(defaults)
+        XCTAssertNotNil(known.learnedRemoteURL)
+        XCTAssertEqual(HubSettingsStore.learned(known, hubID: "hub-1", publicURL: nil), known)
+
+        let moved = HubSettingsStore.learned(known, hubID: "hub-2", publicURL: nil)
+        XCTAssertEqual(moved.preferredHubID, "hub-2")
+        XCTAssertNil(moved.learnedRemoteURL)
+        HubSettingsStore.learn(hubID: "hub-2", publicURL: nil, defaults)
+        XCTAssertNil(HubSettingsStore.connectionSettings(defaults).learnedRemoteURL)
+    }
+
+    /// Before the new hub has ever answered, its token is what tells it from
+    /// the old one, already while the form is being filled in.
+    func testANewTokenForgetsTheLearnedAddressAndANewAddressDoesNot() {
+        defer { try? HubCredentials(service: suite).delete() }
+        let form = model()
+        form.addressText = "raspberrypi.local"
+        form.token = "one"
+        _ = form.save()
+        HubSettingsStore.learn(hubID: "hub-1", publicURL: "https://pi.tail1.ts.net", defaults)
+        form.preferredHubID = "hub-1"
+        XCTAssertNotNil(form.connection.learnedRemoteURL)
+
+        form.addressText = "raspberrypi.local:8765"
+        XCTAssertNotNil(form.connection.learnedRemoteURL)
+        form.token = "two"
+        XCTAssertNil(form.connection.learnedRemoteURL)
+        form.token = "one"
+        XCTAssertNotNil(form.connection.learnedRemoteURL)
+
+        form.token = "two"
+        _ = form.save()
+        XCTAssertNil(HubSettingsStore.connectionSettings(defaults).learnedRemoteURL)
+    }
+
     func testTheTwoAddressSettingsKeepWorkingAndBecomeOneOnSave() {
         defaults.set("ws://raspberrypi.local:8765", forKey: HubSettingsStore.lanKey)
         defaults.set("https://pi.tail1.ts.net", forKey: HubSettingsStore.remoteKey)

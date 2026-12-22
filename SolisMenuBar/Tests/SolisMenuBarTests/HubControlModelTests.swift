@@ -115,4 +115,50 @@ final class HubControlModelTests: XCTestCase {
         hub.discovered = [DiscoveredHub(name: "Hub", hubID: "id", url: URL(string: "http://10.0.0.5:8765"))]
         XCTAssertTrue(model.isCurrent(for: hub))
     }
+
+    /// A hub known only by its advertisement has no address until Bonjour has
+    /// found it, which was reported as a failure and never tried again.
+    func testAHubStillBeingLookedForIsReadOnceItsAddressIsKnown() async {
+        let transport = HubsTransport()
+        let model = HubControlModel(transport: transport)
+        let looking = HubAdminTarget(
+            connection: HubConnectionSettings(preferredHubID: "hub-1"), auth: HubAuth(token: "token")
+        )
+        await model.targetChanged(to: looking)
+        XCTAssertEqual(model.loadState, .searching)
+        await model.addressesFound(for: looking)
+        XCTAssertEqual(model.loadState, .searching)
+        XCTAssertEqual(transport.recorded.count, 0)
+
+        let found = target("hub-a.local", token: "token")
+        await model.addressesFound(for: found)
+        XCTAssertEqual(model.loadState, .loaded)
+
+        // Once loaded, an address that moves must not cost an unsaved edit.
+        model.draft.minimumVoltage = 210
+        await model.addressesFound(for: found)
+        XCTAssertEqual(model.draft.minimumVoltage, 210)
+        XCTAssertEqual(transport.recorded.count, 1)
+    }
+
+    /// A new EV priority reaches a running poller without a restart, and was
+    /// then reported as having changed nothing.
+    func testAChangeThatNeededNoRestartIsNotCalledNoChange() async {
+        let model = HubControlModel(transport: HubsTransport())
+        let hub = target("hub-a.local", token: "token")
+        await model.load(from: hub)
+        XCTAssertFalse(model.changesOnlyEVPriority)
+        model.draft.evPriority = "ev"
+        XCTAssertTrue(model.changesOnlyEVPriority)
+        await model.apply(for: hub)
+        XCTAssertEqual(model.applyState, .succeeded("Saved. No restart was needed."))
+
+        await model.apply(for: hub)
+        XCTAssertEqual(
+            model.applyState, .succeeded("Saved. The hub was already running these settings.")
+        )
+        model.draft.evPriority = "ev"
+        model.draft.minimumVoltage = 210
+        XCTAssertFalse(model.changesOnlyEVPriority)
+    }
 }
