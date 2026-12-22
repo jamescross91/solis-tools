@@ -30,6 +30,7 @@ import math
 import os
 import random
 import signal
+import sqlite3
 import sys
 import tempfile
 import types
@@ -104,6 +105,10 @@ class Scenario:
     drop: Any = lambda t: False
     refuse: Any = lambda t: False
     link_down: Any = lambda t: False
+    # The data logger accepts a connection and closes it on the first request.
+    hangs_up: Any = lambda t: False
+    # What the meter reports instead of the voltage, when not None.
+    meter_v: Any = lambda t: None
     # (time, register, raw) set in the Solis app.
     household: list[tuple[float, int, int]] = field(default_factory=list)
     clock_steps: list[tuple[float, float]] = field(default_factory=list)
@@ -142,6 +147,8 @@ class Plant:
         self.refuses_holding_reads: Any = lambda t: False
         # The inverter stops at these when asked for more.
         self.most_accepted: dict[int, int] = {}
+        # A read starting here never gets a reply.
+        self.unanswered: int | None = None
         # Until then it acknowledges a write and does nothing.
         self.ignores_writes_until = -math.inf
         self.on_kill: Any = lambda: None
@@ -189,6 +196,9 @@ class Plant:
             self.faults.append(t)
             self.clock.now += 5
             raise ConnectionException("link down")
+        if s.hangs_up(t):
+            self.faults.append(t)
+            raise ConnectionException("closed by the logger")
         self.clock.now += s.reply_s / 2
 
     def reply(self, registers: list[int]) -> Any:
@@ -240,9 +250,14 @@ def modbus_client(plant: Plant) -> type:
                 # no compare-and-swap. So the household acts between polls.
                 plant.household_changes()
             plant.request()
+            if address == plant.unanswered:
+                plant.clock.now += 12
+                raise ModbusIOException("no answer")
             grid, volts = plant.advance()
             bank = {33000: 1, 35000: 0x2010, 33095: 3, 33139: 50}
             bank[33073] = bank[33251] = round(volts * 10)
+            if (meter_v := plant.scenario.meter_v(plant.clock.now)) is not None:
+                bank[33251] = round(meter_v * 10)
             bank[33147] = round(plant.scenario.house_kw(plant.clock.now) * 1000)
             bank[33135] = 0 if plant.battery_kw >= 0 else 1
             bank[33149], bank[33150] = words(abs(plant.battery_kw))
@@ -323,6 +338,8 @@ def run(plant: Plant, directory: Path, seconds: float, arguments: tuple[str, ...
         if result.samples or not (result.code == "exit 1" and "connect" in result.stderr):
             return result
         plant.clock.now += 5
+        if plant.clock.now >= until:
+            return result
 
 
 def run_once(plant: Plant, directory: Path, seconds: float, arguments: tuple[str, ...]) -> Result:
@@ -413,8 +430,10 @@ def run_once(plant: Plant, directory: Path, seconds: float, arguments: tuple[str
         # The operating system frees a dead process's lock and files.
         for runtime in runtimes:
             runtime.journal.close()
-            if runtime.history_store is not None:
-                runtime.history_store.connection.close()
+            # The old code held the connection itself.
+            store = getattr(runtime.history_store, "store", runtime.history_store)
+            if store is not None:
+                store.connection.close()
         # Whatever ran on the way out of a killed process never happened.
         if kept[0] is None:
             journal.unlink(missing_ok=True)
@@ -836,6 +855,119 @@ class FullDiskTests(HouseTestCase):
         self.disk_full(lambda t: False)
         self.assertEqual(self.run_for(plant, 1).code, 130)
         self.assertEqual(plant.registers, plant.limits)
+
+
+class OptionalPartsTests(HouseTestCase):
+    """What control does not need cannot stop it, or the readings."""
+
+    def assert_controlled(self, plant: Plant, result: Result) -> None:
+        self.assertEqual(result.code, 130, result.stderr)
+        self.assertTrue([w for w in plant.writes if w.value < w.before], "nothing was cut")
+        self.assertEqual(plant.registers, plant.limits)
+        self.assertEqual(plant.connections, 1)
+
+    def history(self) -> Path:
+        return self.directory / "history.sqlite3"
+
+    def minutes(self) -> int:
+        with contextlib.closing(sqlite3.connect(self.history())) as database:
+            return int(database.execute("SELECT count(*) FROM voltage_minutes").fetchone()[0])
+
+    def test_a_damaged_history_is_kept_and_a_new_one_started(self):
+        self.history().write_bytes(b"not a database at all" * 800)
+        plant = self.low_supply()
+        result = self.run_for(plant, 300)
+        self.assert_controlled(plant, result)
+        self.assertEqual(result.stderr.count("voltage history was damaged"), 1)
+        (damaged,) = self.directory.glob("history.sqlite3.damaged-*")
+        self.assertTrue(damaged.read_bytes().startswith(b"not a database"))
+        self.assertGreater(self.minutes(), 3)
+
+    def test_a_history_that_cannot_be_opened_is_a_warning(self):
+        self.history().mkdir()
+        plant = self.low_supply()
+        result = self.run_for(plant, 300)
+        self.assert_controlled(plant, result)
+        self.assertEqual(result.stderr.count("voltage history is not being recorded"), 1)
+        self.assertIn("absolute minimum", " ".join(e for s in result.samples for e in s["events"]))
+
+    def test_a_locked_history_is_left_alone_and_tried_again(self):
+        plant = self.low_supply()
+        self.run_for(plant, 1)
+        database = sqlite3.connect(self.history(), isolation_level=None)
+        self.addCleanup(database.close)
+        database.execute("BEGIN EXCLUSIVE")
+
+        def release(t: float) -> float:
+            if t > 200 and database.in_transaction:
+                database.execute("ROLLBACK")
+            return 0.5
+
+        plant.scenario.house_kw = release
+        connect = sqlite3.connect
+        with patch("sqlite3.connect", lambda path, **_: connect(path, timeout=0.01)):
+            result = self.run_for(plant, 500)
+        self.assertEqual(result.code, 130, result.stderr)
+        self.assertTrue(plant.writes)
+        self.assertIn("database is locked", result.stderr)
+        self.assertEqual(list(self.directory.glob("*.damaged-*")), [])
+        self.assertGreater(self.minutes(), 2, "recording never resumed")
+
+    def test_a_meter_that_reads_nothing_hides_only_the_voltage(self):
+        # The reduced limit cannot go back while the voltage is unknown, and
+        # nothing else may be written either.
+        for start in (0.0, 30.0):
+            with self.subTest(start=start):
+                self.setUp()
+                plant = self.low_supply(
+                    until=10_000, meter_v=lambda t, start=start: 0.0 if start <= t < 90 else None
+                )
+                result = self.run_for(plant, 200)
+                self.assertEqual(result.code, 130, result.stderr)
+                dark = [s for s in result.samples if start + 2 < s["at"] < 88]
+                self.assertEqual({s["error"] for s in dark}, {None})
+                self.assertEqual({s["state"] for s in dark}, {"Suspended"})
+                self.assertIn("meter/PCC voltage decoded as 0", dark[0]["reason"])
+                self.assertEqual([w for w in plant.writes if start + 2 < w.at < 90], [])
+                # Recovery samples come first, then control carries on.
+                self.assertEqual(result.samples[-1]["state"], "Import regulating")
+                self.assertTrue([w for w in plant.writes if w.at < 110])
+                self.assertEqual(plant.registers, plant.limits)
+
+    def test_no_reply_to_the_capability_read_does_not_stop_control(self):
+        plant = self.low_supply()
+        plant.unanswered = 34502
+        result = self.run_for(plant, 200)
+        self.assert_controlled(plant, result)
+
+    def test_an_unused_import_limit_does_not_stop_export_control(self):
+        for raw in (0, CONFIGURED_IMPORT + 10):
+            with self.subTest(raw=raw):
+                self.setUp()
+                plant = self.house(
+                    base_v=lambda t: 250.0,
+                    volts_per_kw=1.0,
+                    pv_kw=lambda t: 9.0,
+                    charge_kw=lambda t: 0,
+                )
+                plant.registers[IMPORT] = plant.limits[IMPORT] = raw
+                result = self.run_for(plant, 60, "--no-dynamic-import-control")
+                self.assert_controlled(plant, result)
+                self.assertEqual({w.register for w in plant.writes}, {EXPORT})
+
+    def test_a_logger_that_hangs_up_is_not_dialled_on_every_cycle(self):
+        plant = self.house(hangs_up=lambda t: 10 < t < 130)
+        result = self.run_for(plant, 200)
+        # At once, then after 1, 2, 4 and so on up to 60 seconds.
+        self.assertLess(plant.connections, 12)
+        self.assertGreater(plant.connections, 5)
+        self.assertIsNone(result.samples[-1]["error"])
+
+    def test_one_dropped_connection_is_redialled_at_once(self):
+        plant = self.house(hangs_up=lambda t: 10 < t < 10.4)
+        result = self.run_for(plant, 30)
+        self.assertEqual(plant.connections, 2)
+        self.assertEqual(len([s for s in result.samples if s["error"]]), 1)
 
 
 class BehaviourTests(HouseTestCase):

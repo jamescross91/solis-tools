@@ -1288,9 +1288,12 @@ class ControllerJournal:
 
     def acquire_lock(self) -> None:
         directory = Path(tempfile.gettempdir()) / f"solis-control-{os.getuid()}"
-        directory.mkdir(mode=0o700, exist_ok=True)
         key = hashlib.sha256(self.device_identity.encode()).hexdigest()
-        descriptor = os.open(directory / f"{key}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            directory.mkdir(mode=0o700, exist_ok=True)
+            descriptor = os.open(directory / f"{key}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError as exc:
+            raise JournalError(f"the controller lock cannot be created: {exc}") from exc
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:

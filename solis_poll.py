@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import hashlib
 import ipaddress
@@ -24,7 +25,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import IO, Any, NoReturn
+from typing import IO, Any, NoReturn, TypeVar
 
 from hypervolt_client import (
     HYPERVOLT_MAX_CURRENT_A,
@@ -58,6 +59,8 @@ from voltage_control import (
     configuration_dict,
     export_validation_path,
 )
+
+_T = TypeVar("_T")
 
 MIN_PYTHON = (3, 10)
 VERSION = "0.10.0"
@@ -247,6 +250,8 @@ class Reading:
     pv_today_kwh: float | None = None
     meter_voltage_v: float | None = None
     meter_sample_monotonic: float | None = None
+    # Why the meter's voltage was not believed, when the rest of the sample was.
+    meter_voltage_fault: str | None = None
 
 
 @dataclass
@@ -610,9 +615,11 @@ class SolisClient:
                 remote_dispatch = self._registers(34503, 3)  # Raw 34502-34504.
                 remote_dispatch_supported = remote_dispatch[0] == 0xAA55
                 remote_dispatch_version = remote_dispatch[1]
-            except ConnectionError:
+            except (ConnectionError, self.modbus_exception):
                 # Capability diagnostics do not authorise Remote Dispatch and
                 # must not prevent the independently verified actuator running.
+                # No reply at all is PyModbus's own exception. A link that is
+                # really dead shows itself in the first poll.
                 pass
         return DeviceInfo(
             model_code=model_code,
@@ -665,13 +672,20 @@ class SolisClient:
 
         voltage = registers[33073] / 10
         meter_voltage = grid[33251] / 10 if meter_enabled else None
+        meter_voltage_fault = None
         state_of_charge = registers[33139]
         house_load_kw = registers[33147] / 1000
         battery_kw = self._unsigned_32(registers[33149], registers[33150]) / 1000
         grid_kw = self._signed_32(grid[33263], grid[33264]) / 1000
         checked(voltage, 0, 300, "grid voltage")
         if meter_voltage is not None:
-            checked(meter_voltage, 100, 300, "meter/PCC voltage")
+            # Alone among these, a value out of range may be true and last: in a
+            # power cut, or with the meter's link down. Refusing the sample for
+            # it hid the battery and every alarm for as long as that lasted.
+            try:
+                checked(meter_voltage, 100, 300, "meter/PCC voltage")
+            except ImplausibleReadingError as exc:
+                meter_voltage, meter_voltage_fault = None, str(exc)
         checked(state_of_charge, 0, 100, "battery state of charge")
         checked(house_load_kw, 0, 70, "house load")
         checked(battery_kw, 0, 250, "battery power")
@@ -702,6 +716,7 @@ class SolisClient:
             pv_today_kwh=slow.pv_today_kwh,
             meter_voltage_v=meter_voltage,
             meter_sample_monotonic=meter_sample_monotonic,
+            meter_voltage_fault=meter_voltage_fault,
         )
 
 
@@ -1075,6 +1090,33 @@ class HypervoltCurrentActuator:
         }
 
 
+def control_event(
+    timestamp: datetime,
+    decision: ControlDecision,
+    grid_kw: float | None,
+    limit_w: int | None,
+    previous_limit_w: int | None = None,
+    message: str | None = None,
+) -> dict[str, Any]:
+    """One entry of the control log, as streamed and as kept in the history."""
+    return {
+        "timestamp": timestamp.isoformat(timespec="seconds"),
+        "state": decision.state.value,
+        "action": decision.action.value,
+        "mode": decision.mode,
+        "message": message or decision.reason,
+        "voltage_v": decision.raw_voltage_v,
+        "grid_kw": grid_kw,
+        "limit_w": limit_w,
+        "previous_limit_w": previous_limit_w,
+        "limit_delta_w": (
+            limit_w - previous_limit_w
+            if limit_w is not None and previous_limit_w is not None
+            else None
+        ),
+    }
+
+
 @dataclass
 class _PendingVoltageMinute:
     minute: int
@@ -1103,7 +1145,9 @@ class VoltageHistoryStore:
         self.path = path
         self.retention_days = retention_days
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.connection = sqlite3.connect(path)
+        # The control loop waits for this. SQLite's own 5 s is most of the way to
+        # a sample being too old to act on.
+        self.connection = sqlite3.connect(path, timeout=1.0)
         self.connection.execute(
             """
             CREATE TABLE IF NOT EXISTS voltage_minutes (
@@ -1276,31 +1320,7 @@ class VoltageHistoryStore:
         )
         self.pending_minute = None
 
-    def record_event(
-        self,
-        timestamp: datetime,
-        decision: ControlDecision,
-        grid_kw: float | None,
-        limit_w: int | None,
-        previous_limit_w: int | None = None,
-        message: str | None = None,
-    ) -> dict[str, Any]:
-        event = {
-            "timestamp": timestamp.isoformat(timespec="seconds"),
-            "state": decision.state.value,
-            "action": decision.action.value,
-            "mode": decision.mode,
-            "message": message or decision.reason,
-            "voltage_v": decision.raw_voltage_v,
-            "grid_kw": grid_kw,
-            "limit_w": limit_w,
-            "previous_limit_w": previous_limit_w,
-            "limit_delta_w": (
-                limit_w - previous_limit_w
-                if limit_w is not None and previous_limit_w is not None
-                else None
-            ),
-        }
+    def record_event(self, event: dict[str, Any]) -> None:
         self.connection.execute(
             "INSERT INTO voltage_events VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
@@ -1314,7 +1334,6 @@ class VoltageHistoryStore:
             ),
         )
         self.connection.commit()
-        return event
 
     def daily_summary(self, now: datetime) -> dict[str, Any]:
         self._flush_pending_minute()
@@ -1346,6 +1365,88 @@ class VoltageHistoryStore:
         self._flush_pending_minute()
         self.connection.commit()
         self.connection.close()
+
+
+class OptionalVoltageHistory:
+    """The history store for a control loop that does not need it.
+
+    The file feeds charts and a daily summary. A damaged, locked or full one
+    used to end the poller, and with it the readings and the voltage protection.
+    Here a failure is a warning, the store is closed, and it is tried again every
+    `retry_s`. The samples in between are missing from the charts.
+    """
+
+    retry_s = 60.0
+
+    def __init__(self, path: Path, retention_days: int):
+        self.path = path
+        self.retention_days = retention_days
+        self.store: VoltageHistoryStore | None = None
+        self.retry_at = -math.inf
+        self.last_error: str | None = None
+        self._use(lambda store: None)
+
+    def _use(self, work: Callable[[VoltageHistoryStore], _T]) -> _T | None:
+        if self.store is None and time.monotonic() < self.retry_at:
+            return None
+        try:
+            if self.store is None:
+                self.store = VoltageHistoryStore(self.path, self.retention_days)
+            return work(self.store)
+        except (sqlite3.Error, OSError) as exc:
+            self._set_aside(exc)
+            return None
+
+    def _set_aside(self, error: Exception) -> None:
+        store, self.store = self.store, None
+        if store is not None:
+            with contextlib.suppress(sqlite3.Error):
+                store.connection.close()
+        self.retry_at = time.monotonic() + self.retry_s
+        message = f"voltage history is not being recorded: {error}"
+        # Only these two say the file itself is bad. A locked or full database
+        # raises the same class, and moving it would lose a healthy history.
+        if "not a database" in str(error) or "malformed" in str(error):
+            damaged = self.path.with_name(f"{self.path.name}.damaged-{int(time.time())}")
+            try:
+                os.replace(self.path, damaged)
+                for suffix in ("-journal", "-wal", "-shm"):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.replace(f"{self.path}{suffix}", f"{damaged}{suffix}")
+            except OSError as exc:
+                message += f"; it cannot be moved aside either: {exc}"
+            else:
+                message = f"voltage history was damaged ({error}); starting a new one, the old one is {damaged}"
+                self.retry_at = -math.inf
+        if message != self.last_error:
+            warn(message)
+            self.last_error = message
+
+    def record_sample(
+        self,
+        timestamp: float,
+        voltage_v: float,
+        grid_kw: float,
+        limit_w: int | None,
+        decision: ControlDecision,
+        emergency_intervention: bool = False,
+    ) -> None:
+        self._use(
+            lambda store: store.record_sample(
+                timestamp, voltage_v, grid_kw, limit_w, decision, emergency_intervention
+            )
+        )
+
+    def record_event(self, event: dict[str, Any]) -> None:
+        self._use(lambda store: store.record_event(event))
+
+    def daily_summary(self, now: datetime) -> dict[str, Any] | None:
+        return self._use(lambda store: store.daily_summary(now))
+
+    def close(self) -> None:
+        if self.store is not None:
+            self._use(lambda store: store.close())
+            self.store = None
 
 
 class VoltageControlRuntime:
@@ -1408,15 +1509,14 @@ class VoltageControlRuntime:
         )
         identity = getattr(client, "control_identity", str(journal_path.resolve()))
         self.journal = ControllerJournal(journal_path, identity)
-        self.journal.acquire_lock()
+        # Without a lock there is no control, but there are still readings;
+        # `initialise` tries for it again.
+        with contextlib.suppress(JournalError):
+            self.journal.acquire_lock()
         self.journal_value: dict[str, Any] | None = None
-        try:
-            self.history_store = (
-                VoltageHistoryStore(history_path, retention_days) if history_path else None
-            )
-        except Exception:
-            self.journal.close()
-            raise
+        self.history_store = (
+            OptionalVoltageHistory(history_path, retention_days) if history_path else None
+        )
         self.events: deque[dict[str, Any]] = deque(maxlen=20)
         self.initialised = False
         self.last_event_signature: tuple[str, str, bool] | None = None
@@ -1558,6 +1658,8 @@ class VoltageControlRuntime:
         because a read that failed part way leads back here: a maximum lowered
         by the failed attempt used to stay lowered for the whole run.
         """
+        if self.journal.lock_descriptor is None:
+            self.journal.acquire_lock()
         self.conservative_holds = []
         self.recovering_modes = set()
         for mode, actuator in self._actuators():
@@ -1915,16 +2017,23 @@ class VoltageControlRuntime:
         if reading.meter_voltage_v is None:
             self.last_meter_monotonic = None
             self.controller.communication_unavailable()
-            self.controller.decision = ControlDecision(
-                VoltageControlState.UNSUPPORTED,
+            fault = reading.meter_voltage_fault
+            decision = self.controller.decision = ControlDecision(
+                VoltageControlState.SUSPENDED if fault else VoltageControlState.UNSUPPORTED,
                 ControlAction.SUSPENDED,
                 None,
                 None,
                 None,
                 None,
-                "meter/PCC voltage register 33251 is unavailable",
+                f"{fault}; no limit is changed until it reads normally"
+                if fault
+                else "meter/PCC voltage register 33251 is unavailable",
             )
-            return self.controller.decision
+            signature = (decision.state.value, "", False)
+            if fault and signature != self.last_event_signature:
+                self._event(decision, reading.grid_kw, None)
+                self.last_event_signature = signature
+            return decision
         if not self.initialised:
             if age > self.configuration.fresh_age_s:
                 return self.controller.communication_unavailable()
@@ -2316,28 +2425,11 @@ class VoltageControlRuntime:
         previous_limit_w: int | None = None,
         message: str | None = None,
     ) -> None:
-        timestamp = datetime.now().astimezone()
+        event = control_event(
+            datetime.now().astimezone(), decision, grid_kw, limit_w, previous_limit_w, message
+        )
         if self.history_store:
-            event = self.history_store.record_event(
-                timestamp, decision, grid_kw, limit_w, previous_limit_w, message
-            )
-        else:
-            event = {
-                "timestamp": timestamp.isoformat(timespec="seconds"),
-                "state": decision.state.value,
-                "action": decision.action.value,
-                "mode": decision.mode,
-                "message": message or decision.reason,
-                "voltage_v": decision.raw_voltage_v,
-                "grid_kw": grid_kw,
-                "limit_w": limit_w,
-                "previous_limit_w": previous_limit_w,
-                "limit_delta_w": (
-                    limit_w - previous_limit_w
-                    if limit_w is not None and previous_limit_w is not None
-                    else None
-                ),
-            }
+            self.history_store.record_event(event)
         self.events.appendleft(event)
         self.events_revision += 1
 
@@ -2351,7 +2443,9 @@ class VoltageControlRuntime:
         """
         decision = self.controller.decision
         if self.history_store and now - self.summary_updated_at >= 60:
-            self.summary = self.history_store.daily_summary(datetime.now().astimezone())
+            summary = self.history_store.daily_summary(datetime.now().astimezone())
+            if summary is not None:
+                self.summary = summary
             self.summary_updated_at = now
         result = decision.stream_dict()
         first_sample = self.streamed_events_revision is None
@@ -2483,11 +2577,9 @@ class VoltageControlRuntime:
                 "hypervolt: charging current left at its last commanded value; "
                 "no baseline restore for this device"
             )
-        try:
-            if self.history_store:
-                self.history_store.close()
-        finally:
-            self.journal.close()
+        if self.history_store:
+            self.history_store.close()
+        self.journal.close()
         return messages
 
 
@@ -3653,6 +3745,7 @@ def main() -> int:
     voltage_runtime: VoltageControlRuntime | None = None
     reconnect_attempt = 0
     reconnect_not_before = 0.0
+    redial = False
     hypervolt_client: HypervoltClient | None = None
     hypervolt_actuator: HypervoltCurrentActuator | None = None
     hypervolt_reconnect_attempt = 0
@@ -3834,6 +3927,10 @@ def main() -> int:
                 )
             else:
                 try:
+                    if redial:
+                        client.connect()
+                        health.reconnects += 1
+                        redial = False
                     if slow_metrics is None or now_monotonic - last_slow_poll >= args.slow_interval:
                         slow_metrics = client.poll_slow(args.pv)
                         last_slow_poll = now_monotonic
@@ -3858,7 +3955,7 @@ def main() -> int:
                         while history and history[0][0] < cutoff:
                             history.popleft()
                     recorder.write(last_reading, health, datetime.now().astimezone())
-                except (UnsupportedProfileError, RecordingError, sqlite3.Error):
+                except (UnsupportedProfileError, RecordingError):
                     raise
                 except ImplausibleReadingError as exc:
                     # Before the first good sample this means the register map is
@@ -3882,17 +3979,30 @@ def main() -> int:
                     if voltage_runtime:
                         voltage_runtime.communication_unavailable()
                     client.close()
-                    try:
-                        client.connect()
-                        health.reconnects += 1
-                    except (ConnectionError, OSError, client.modbus_exception) as reconnect_error:
-                        delay = _next_backoff_delay_s(reconnect_attempt)
-                        reconnect_attempt += 1
+                    redial = True
+                    if reconnect_attempt == 0:
+                        # One dropped connection is redialled at once, or each
+                        # would cost a second without voltage protection.
+                        try:
+                            client.connect()
+                            health.reconnects += 1
+                            redial = False
+                        except (
+                            ConnectionError,
+                            OSError,
+                            client.modbus_exception,
+                        ) as reconnect_error:
+                            last_error = f"{last_error}; reconnect failed: {reconnect_error}"
+                    if redial:
+                        # A logger that accepts a connection and then drops it is
+                        # as much in trouble as one that refuses, and used to be
+                        # dialled on every cycle. The dialling waits as well: a
+                        # connection opened now could be closed as idle by the
+                        # time the wait is over.
+                        delay = _next_backoff_delay_s(max(0, reconnect_attempt - 1))
                         reconnect_not_before = time.monotonic() + delay
-                        last_error = (
-                            f"{last_error}; reconnect failed: {reconnect_error}; "
-                            f"retrying in {delay:g}s"
-                        )
+                        last_error = f"{last_error}; retrying in {delay:g}s"
+                    reconnect_attempt += 1
 
             if last_reading is None:
                 # The connection and identity block already succeeded, so a
@@ -3935,7 +4045,7 @@ def main() -> int:
         return 130
     except UnsupportedProfileError as exc:
         fail(str(exc), 1)
-    except (RecordingError, sqlite3.Error, ValueError, RuntimeError) as exc:
+    except (RecordingError, ValueError, RuntimeError) as exc:
         fail(str(exc), 1)
     except HypervoltError as exc:
         fail(f"cannot connect to the Hypervolt charger: {exc}", 1)

@@ -19,6 +19,7 @@ from solis_poll import (
     Reading,
     VoltageControlRuntime,
     VoltageHistoryStore,
+    control_event,
 )
 from voltage_control import (
     ControlAction,
@@ -1132,13 +1133,10 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
             decision = controller.decision
             store.record_sample(60, 220, -2, 10_000, decision)
             store.record_sample(62, 218, -3, 9_500, decision)
-            event = store.record_event(
-                __import__("datetime").datetime.now().astimezone(),
-                decision,
-                -3,
-                9_500,
-                10_000,
+            event = control_event(
+                __import__("datetime").datetime.now().astimezone(), decision, -3, 9_500, 10_000
             )
+            store.record_event(event)
             store.close()
             database = sqlite3.connect(path)
             row = database.execute(

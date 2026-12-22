@@ -131,7 +131,9 @@ a dead link is detected no later than before. The meter/PCC register is probed
 once per run rather than on every fast poll, because firmware without it
 answered the same read with illegal-address every half second.
 
-After a connection failure the reconnect delay doubles from 1 s to 60 s. The
+The first redial after a dropped connection is immediate. If no poll succeeds
+after that, the delay doubles from 1 s to 60 s, whether the logger refuses the
+connection or accepts it and then closes it. The
 loop does not poll during that wait: PyModbus dials the host inside every read,
 so polling through the backoff made a connect attempt every interval.
 
@@ -160,6 +162,12 @@ value is physically impossible. The same signal means two different things:
   keep the connection, count it in `rejected_samples`.
 
 Treating both as fatal is why one bad frame used to end a multi-week run.
+
+The meter/PCC voltage is the exception. In a power cut, or with the meter's link
+down, it may honestly read 0 for hours (not confirmed on hardware), and every
+other register is still good. So the sample is kept with no meter voltage,
+control is suspended with the value it read as the reason, and the filter and
+the three recovery samples start again when it comes back.
 
 ### Recording and history
 
@@ -388,7 +396,9 @@ writes an arbitrary register. Suppressed command proposals become holding
 samples and only real writes or operating-state transitions enter the event log.
 
 SQLite telemetry transactions are batched for 60 seconds, with event and close
-flushes. Safety-journal writes are independent and durable before transmission.
+flushes. `OptionalVoltageHistory` stands between them and the control loop: any
+error is a warning, waits at most a second, and closes the store for a minute.
+Safety-journal writes are independent and durable before transmission.
 Sensitivity observations use signed measured grid-power responses and expire
 even if no later command occurs. The menu-bar lifecycle serialises asynchronous
 stop/start requests, drains pipes until exit and refuses replacement on timeout.

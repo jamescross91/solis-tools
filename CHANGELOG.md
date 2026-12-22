@@ -46,6 +46,18 @@ versioning](https://semver.org/spec/v2.0.0.html).
   floor. The car's cut was a share of the ceiling's, which was then nothing, so
   a car drawing 7 kW kept it. It is now cut by the emergency step itself, and
   not again until the charger has had time to follow.
+- A damaged, locked or full voltage history file no longer stops the monitor.
+  It only feeds charts, but any error in it ended the readings and the voltage
+  protection, and a damaged file did so again at every start. It is now a
+  warning; a damaged file is renamed and a new one started.
+- A meter voltage out of range, as in a power cut, no longer hides the rest of
+  the readings or stops the monitor from starting. Control is suspended, with
+  the reason, until the voltage reads normally.
+- A data logger that accepts a connection and then closes it is dialled with the
+  same growing delay as one that refuses. It was dialled on every poll.
+- Export control starts when import control is off, whatever the unused import
+  limit register holds, and an unanswered read of a register that is only for
+  diagnostics no longer stops the monitor from starting.
 - A value the inverter will not take in full is no longer a lost connection.
 - With no room on the disk for the recovery journal the limits are held where
   they are and the stream says why, instead of the connection being dropped on
