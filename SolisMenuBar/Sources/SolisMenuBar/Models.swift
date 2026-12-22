@@ -74,6 +74,11 @@ private struct TimeSeriesStorage<Element: Sendable>: Sendable {
         storage.append(element)
     }
 
+    mutating func replaceLast(with element: Element) {
+        guard startIndex < storage.count else { return }
+        storage[storage.count - 1] = element
+    }
+
     mutating func discardPrefix(while shouldDiscard: (Element) -> Bool) {
         while startIndex < storage.count, shouldDiscard(storage[startIndex]) {
             startIndex += 1
@@ -139,7 +144,11 @@ struct HistoryBuffer: Sendable {
     mutating func append(_ point: HistoryPoint) -> Bool {
         if let last = storage.last,
            point.date.timeIntervalSince(last.date) < Self.displaySampleInterval {
-            return false
+            // An emergency can be a single sample. It takes the place of the
+            // ordinary one already kept, or the long charts never show it.
+            guard point.controlEmergency, !last.controlEmergency else { return false }
+            storage.replaceLast(with: point)
+            return true
         }
 
         storage.append(point)

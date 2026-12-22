@@ -72,6 +72,24 @@ versioning](https://semver.org/spec/v2.0.0.html).
 - Disconnect lasts until you connect again or restart the app; opening the
   dashboard used to connect by itself. Opening it no longer restarts a poller
   that is waiting to try again after a crash.
+- Direct-mode settings changed in the menu bar are stored only by **Save and
+  connect**. They used to be stored as they were typed, so an abandoned edit,
+  even turning on dynamic control, took effect at the next launch.
+- Export regulation can always be turned off in the menu bar. After a change
+  of logger address it was locked on, and the poller would not start.
+- After switching to another hub, the menu bar no longer tries the previous
+  hub's public address, which would have been sent the new hub's token.
+- The hub settings form waits for a hub found by Bonjour to give its address
+  and then reads its settings, instead of stopping at "No hub address to
+  test".
+- A change the hub applied without restarting its poller, such as the EV
+  priority, is no longer reported as "already running these settings", and the
+  question before it no longer promises a restart.
+- The menu bar's voltage control charts show every emergency and the lowest
+  and highest voltages. On the 24 h view a single emergency was drawn about
+  one time in ten.
+- After a dropped connection the menu bar asks the hub only for the history it
+  missed, not for the whole day again (about 3 MB before compression).
 
 ## 0.10.0
 

@@ -147,7 +147,8 @@ struct DashboardView: View {
         let maximumExportKw: Double
     }
 
-    /// Direct mode charts against the settings this Mac passed to its poller.
+    /// Direct mode charts against the settings this Mac passed to its poller,
+    /// or would pass to it before the first start.
     /// In Hub mode those settings are the hub's, so the chart follows what the
     /// hub reports; a field it did not send falls back to the stored value.
     private func chartBounds(for control: VoltageControlDetails) -> ChartBounds {
@@ -1359,15 +1360,15 @@ private struct VoltageControlChartView: View {
 
     var body: some View {
         let allPoints = points
-        let renderedPoints = chartSamples(allPoints, maximumCount: 360)
+        let renderedPoints = controlChartSamples(allPoints, maximumCount: 360)
         let latestPoint = allPoints.last
         let hoveredVoltagePoint = nearestPoint(in: allPoints, to: hoveredVoltageDate)
         let hoveredPowerPoint = nearestPoint(in: allPoints, to: hoveredPowerDate)
-        let notablePoints = chartSamples(
+        // Every emergency is marked, whatever the number of ordinary changes.
+        let notablePoints = allPoints.filter(\.controlEmergency) + chartSamples(
             allPoints.filter {
-                $0.controlEmergency
-                    || $0.controlAction == "Increasing"
-                    || $0.controlAction == "Reducing"
+                !$0.controlEmergency
+                    && ($0.controlAction == "Increasing" || $0.controlAction == "Reducing")
             },
             maximumCount: 120
         )
@@ -1707,6 +1708,29 @@ func chartSamples<Element>(
     guard maximumCount > 1, values.count > maximumCount else { return values }
     let scale = Double(values.count - 1) / Double(maximumCount - 1)
     return (0..<maximumCount).map { values[Int((Double($0) * scale).rounded())] }
+}
+
+/// The samples a control chart draws. Taking every nth one, as chartSamples
+/// does, misses most of the excursions it is there to show, so each stretch
+/// gives its lowest and its highest voltage, and every emergency is kept.
+func controlChartSamples(_ points: [HistoryPoint], maximumCount: Int) -> [HistoryPoint] {
+    guard maximumCount > 3, points.count > maximumCount else { return points }
+    // Two from each stretch, and the first and last points of the series.
+    let stretches = (maximumCount - 2) / 2
+    var kept = Set([0, points.count - 1])
+    for stretch in 0..<stretches {
+        let range = (stretch * points.count / stretches)..<((stretch + 1) * points.count / stretches)
+        let measured = range.filter { points[$0].meterVoltageV != nil }
+        let voltage = { (index: Int) in points[index].meterVoltageV ?? 0 }
+        if let lowest = measured.min(by: { voltage($0) < voltage($1) }) {
+            kept.insert(lowest)
+        }
+        if let highest = measured.max(by: { voltage($0) < voltage($1) }) {
+            kept.insert(highest)
+        }
+    }
+    return points.indices.filter { kept.contains($0) || points[$0].controlEmergency }
+        .map { points[$0] }
 }
 
 private func nearestSortedPoint<Element>(

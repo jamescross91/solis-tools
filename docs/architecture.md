@@ -237,6 +237,13 @@ advertised frees the launch it was holding, so a hub whose machine is only
 restarting can come back to find the Mac's poller running; the dashboard then
 asks again, but does not stop it.
 
+`HubSource` fills the charts from the hub's history on every connection. After
+the first it asks only for what came after the last sample known to be held
+without a gap, in the hub's own timestamps, and for everything again if the
+hub's ID changes. The public address a hub reports is kept with that hub: a new
+hub ID, or a new token in the form, forgets it, so that one hub's token is never
+sent to another's address.
+
 ## SolisMenuBar
 
 | File | Responsibility |
@@ -255,8 +262,9 @@ asks again, but does not stop it.
 | `OctopusLoginRunner.swift` | Drives `octopus-login` the same way for the Octopus sign-in form; see docs/octopus-integration.md |
 
 General chart history is memory-only and downsampled to one point per 30 seconds
-over a 24-hour window — about 2,880 points. Retaining every poll sample for that
-long made the popover slow to open.
+over a 24-hour window, about 2,880 points. Retaining every poll sample for that
+long made the popover slow to open. An emergency takes the place of the ordinary
+point in its 30 seconds, because it can be a single sample.
 
 When dynamic control is enabled, a separate native-resolution ring retains the
 last 30 minutes for the voltage/power control chart. The poller persists
@@ -270,8 +278,11 @@ high- or low-voltage operating band, distinguish signed grid flow from the activ
 actuator limit, and expose exact samples on pointer hover. Activity events carry
 the previous, current and delta limit so the UI can state what changed and why.
 
-Chart preparation runs once per SwiftUI refresh. Lines are uniformly sampled to
-at most 360 visible marks, while ranges and hover lookup retain the full history.
+Chart preparation runs once per SwiftUI refresh. Lines are sampled to about 360
+visible marks, while ranges and hover lookup retain the full history. The
+voltage control charts keep the lowest and highest voltage of each stretch and
+every emergency, which an even sampling would mostly miss; the others are
+sampled evenly.
 Hover dates snap to real samples and only publish state when that sample changes;
 nearest-sample lookup is logarithmic because history remains time ordered.
 
