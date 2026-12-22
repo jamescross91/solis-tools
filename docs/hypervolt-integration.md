@@ -76,7 +76,9 @@ separately, of the last frame of any kind. The two differ while the car is
 idle: updates may stop, but the link still answers pings. The stream carries
 them as `telemetry_age_s` and `last_frame_age_s`.
 
-A message that has only partly arrived stays in the buffer for the next call.
+A message that has only partly arrived stays in the buffer for the next call. One
+call reads at most 200 frames, pings and pongs included, so a flood of them cannot
+hold up the control loop.
 
 Connecting is the part that waits: up to three round trips, each with the ten
 second `--hypervolt-timeout`. `HypervoltLink` in `solis_poll.py` runs it on a
@@ -87,13 +89,14 @@ is handed to the control loop (`use_connection()`), which does everything else.
 Stopping does not wait for an attempt: it closes its own connection when it ends.
 
 A connection that has worked and then drops is replaced at once. Failed attempts,
-and connections the cloud closes before sending anything, back off from 1 s to
-60 s. In the second case the access token is fetched again too, as it may be what
-was refused. So is a login answered with `{"result": {"authenticated": false}}`,
-which leaves the socket open and answering pings: the charger showed as connected,
-with no readings and no error. That reply is the one the Home Assistant integration
-documents; nobody has seen it from a real charger. No other message ends a
-connection, one with an error included. Any reply the client cannot use, such as one cut short or without
+and connections that end before the charger has sent a reading, back off from 1 s to
+60 s. An answer to the login is not a reading: the cloud may send one and close. In
+the second case the access token is fetched again too, as it may be what
+was refused. So is a login answered with `{"result": {"authenticated": false}}` or
+with an `error`, which leaves the socket open and answering pings: the charger showed as connected,
+with no readings and no error. The first reply is the one the Home Assistant integration
+documents; nobody has seen either from a real charger. No other message ends a
+connection, an error about anything but the login included. Any reply the client cannot use, such as one cut short or without
 the expected fields, is a `HypervoltError` and so only another failed attempt.
 
 `HypervoltState.is_charging(now, stale_age_s)` is deliberately fail-closed:

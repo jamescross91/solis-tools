@@ -116,6 +116,10 @@ class FakeHypervoltCloud:
         self.close_after_login = False
         # Say that the login is refused, then answer only pings.
         self.refuse_login = False
+        # Answer the login with this in place of the usual "result", and no more.
+        self.login_answer: dict[str, object] | None = None
+        # Close straight after answering the login.
+        self.close_after_answer = False
         self.token_requests: list[dict[str, str]] = []
         self.applied: list[dict[str, object]] = []
         self._lock = threading.Lock()
@@ -340,6 +344,13 @@ class FakeHypervoltCloud:
         except json.JSONDecodeError:
             return
         method = message.get("method")
+        if self.login_answer is not None:
+            if method == "login":
+                answer = {"jsonrpc": "2.0", "id": message.get("id"), **self.login_answer}
+                _send_ws_frame(connection, json.dumps(answer))
+                if self.close_after_answer:
+                    _send_ws_frame(connection, "", opcode=0x8)
+            return
         if method == "login" or self.refuse_login:
             if method == "login":
                 _send_ws_frame(

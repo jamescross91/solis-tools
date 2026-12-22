@@ -58,7 +58,10 @@ versioning](https://semver.org/spec/v2.0.0.html).
   sign-in had failed, as if the password were wrong.
 - A Hypervolt login that is refused without the connection being closed is
   reported and tried again with a growing delay. The charger showed as connected,
-  with no readings and no error.
+  with no readings and no error. The delay now also grows when the cloud answers
+  the login and then closes the connection, which was tried again on every cycle.
+- A flood of pings or pongs from Hypervolt's cloud can no longer hold up the control
+  loop for as long as it lasts.
 - The daily voltage summary starts at midnight on the two days the clocks change.
   It started an hour out, so it could miss the day's first hour or count the last
   one of the day before.

@@ -429,33 +429,54 @@ class RefusedLoginTests(unittest.TestCase):
             self.assertTrue(client.state.connected)
             self.assertEqual(client.state.max_current_ma, 32000)
 
-    def test_the_poller_waits_longer_after_each_refused_login(self):
-        """A refusal arrives after the connection has been made, so signing in
-        again at once would ask for a token on every cycle."""
+    def test_an_error_in_answer_to_the_login_is_a_refusal(self):
         with FakeHypervoltCloud() as fake:
-            fake.refuse_login = True
+            fake.login_answer = {"error": {"code": 401, "message": "Unauthorized"}}
             client = make_client(fake)
-            actuator = HypervoltCurrentActuator(client, 6, 32, 5)
-            link = HypervoltLink(client, actuator)
-            self.addCleanup(link.close)
-            now, sign_ins, errors = 0.0, [], set()
-            deadline = time.monotonic() + 10
-            while len(sign_ins) < 4 and time.monotonic() < deadline:
-                before = len(fake.token_requests)
-                link.poll(now)
-                while link.connecting and link.outcome.empty():
-                    time.sleep(0.005)
-                if len(fake.token_requests) > before:
-                    sign_ins.append(now)
-                if actuator.last_error:
-                    errors.add(actuator.last_error)
-                time.sleep(0.02)
-                now += 0.25
-            gaps = [b - a for a, b in zip(sign_ins, sign_ins[1:], strict=False)]
-            self.assertEqual(len(gaps), 3)
-            for gap, least in zip(gaps, (1, 2, 4), strict=True):
-                self.assertGreaterEqual(gap, least)
-            self.assertEqual(errors, {"Hypervolt refused the login"})
+            self.addCleanup(client.close)
+            client.connect()
+            with self.assertRaisesRegex(HypervoltAuthError, "refused the login"):
+                self.poll_for(client)
+            self.assertFalse(client.state.connected)
+
+    def test_the_poller_waits_longer_each_time_a_login_leads_nowhere(self):
+        """The answer arrives after the connection has been made, so signing in
+        again at once would do the same on every cycle."""
+        error = {"error": {"code": 401, "message": "Unauthorized"}}
+        for name, answer, close, reported in (
+            ("refused", {"result": {"authenticated": False}}, False, "refused the login"),
+            ("an error", error, False, "refused the login"),
+            ("accepted, then closed", {"result": {"authenticated": True}}, True, "was closed"),
+        ):
+            with self.subTest(name), FakeHypervoltCloud() as fake:
+                fake.login_answer = answer
+                fake.close_after_answer = close
+                self.check_backoff(fake, reported)
+
+    def check_backoff(self, fake: FakeHypervoltCloud, reported: str) -> None:
+        actuator = HypervoltCurrentActuator(make_client(fake), 6, 32, 5)
+        link = HypervoltLink(actuator.client, actuator)
+        self.addCleanup(link.close)
+        now, sign_ins, errors = 0.0, [], set()
+        deadline = time.monotonic() + 10
+        while len(sign_ins) < 4 and time.monotonic() < deadline:
+            before = len(fake.token_requests)
+            link.poll(now)
+            while link.connecting and link.outcome.empty():
+                time.sleep(0.005)
+            # Each attempt also gets a new token: the old one may be the reason.
+            if len(fake.token_requests) > before:
+                sign_ins.append(now)
+            if actuator.last_error:
+                errors.add(actuator.last_error)
+            time.sleep(0.02)
+            now += 0.25
+        gaps = [b - a for a, b in zip(sign_ins, sign_ins[1:], strict=False)]
+        self.assertEqual(len(gaps), 3)
+        for gap, least in zip(gaps, (1, 2, 4), strict=True):
+            self.assertGreaterEqual(gap, least)
+        self.assertEqual(len(errors), 1)
+        self.assertIn(reported, errors.pop())
 
 
 class TelemetryAndControlTests(unittest.TestCase):
@@ -477,6 +498,30 @@ class TelemetryAndControlTests(unittest.TestCase):
                 time.sleep(0.1)
                 client.poll()
                 self.assertEqual(client.state.charging, charging == b"true")
+
+    def test_a_flood_of_frames_that_are_not_messages_does_not_hold_the_caller(self):
+        """Only messages were counted, so the control loop read pings for as long
+        as they kept coming."""
+        for frame in (b"\x8a\x00", b"\x89\x00", b"\x82\x00"):
+            with self.subTest(frame), FakeHypervoltCloud() as fake:
+                client = make_client(fake)
+                self.addCleanup(client.close)
+                client.connect()
+                ws = client._sync_ws
+                assert ws is not None
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline and client.state.max_current_ma is None:
+                    client.poll()
+                    time.sleep(0.01)
+                body = b'{"params": {"charging": true}}'
+                fake.send_raw(frame * 1000 + b"\x81" + bytes([len(body)]) + body)
+                for _ in range(20):
+                    before = ws.frames_received
+                    client.poll()
+                    self.assertLessEqual(ws.frames_received - before, client.max_frames_per_poll)
+                    time.sleep(0.01)
+                # Read in the end, across several polls.
+                self.assertTrue(client.state.charging)
 
     def test_half_a_message_does_not_hold_up_the_caller(self):
         with FakeHypervoltCloud() as fake:

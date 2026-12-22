@@ -209,7 +209,9 @@ class HypervoltWebSocket:
         # When any frame (a pong included) last arrived, for the keepalive.
         # Starts at the open so a socket that never sends anything is caught too.
         self.last_frame_monotonic = time.monotonic()
-        self.received_frame = False
+        self.frames_received = 0
+        # The message that signed in, to recognise the answer to it.
+        self.login_id: str | None = None
 
     def handshake(self, path: str, headers: dict[str, str]) -> None:
         key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
@@ -277,14 +279,15 @@ class HypervoltWebSocket:
             header += struct.pack(">Q", length)
         self.sock.sendall(bytes(header) + self._masked(payload))
 
-    def poll_recv(self) -> str | None:
-        """Return the next whole text message, or None if there is not one yet.
+    def poll_recv(self, last_frame: int | None = None) -> str | None:
+        """Return the next whole text message, or None if there is not one yet
+        or `frames_received` has reached `last_frame`.
 
         Never waits. A frame that has only partly arrived stays in the buffer
         until the rest does; if it never does, no frame completes and the
         client's silence limit ends the connection.
         """
-        while True:
+        while last_frame is None or self.frames_received < last_frame:
             frame = self._take_frame()
             if frame is None:
                 if not self._receive_waiting():
@@ -292,7 +295,7 @@ class HypervoltWebSocket:
                 continue
             fin, opcode, payload = frame
             self.last_frame_monotonic = time.monotonic()
-            self.received_frame = True
+            self.frames_received += 1
             if not fin:
                 raise HypervoltProtocolError("a fragmented Hypervolt websocket message arrived")
             if opcode == 0x8:
@@ -307,6 +310,7 @@ class HypervoltWebSocket:
             elif opcode == 0x1:
                 return payload.decode("utf-8", "replace")
             # Anything else, a pong included, only proves the peer is there.
+        return None
 
     def _receive_waiting(self) -> bool:
         """Buffer what has already arrived; False when that is nothing."""
@@ -371,7 +375,7 @@ class HypervoltClient:
     carries on with the credentials it holds and calls again at the next attempt.
     """
 
-    max_messages_per_poll = 200
+    max_frames_per_poll = 200
 
     def __init__(
         self,
@@ -400,7 +404,8 @@ class HypervoltClient:
         self._access_token_expires_at = 0.0
         self._sync_ws: HypervoltWebSocket | None = None
         self._last_ping_at = 0.0
-        # Whether the connection in use has delivered a message yet.
+        # Whether the connection in use has delivered a reading yet. A reply to
+        # the login does not count: the cloud may close straight after it.
         self.heard = False
         self.keepalive_ping_s = KEEPALIVE_PING_S
         self.silent_limit_s = SILENT_LIMIT_S
@@ -546,7 +551,7 @@ class HypervoltClient:
         self.credentials.charger_id = self.charger_id
         ws = self._open(f"/ws/charger/{self.charger_id}/sync")
         try:
-            self._send(
+            ws.login_id = self._send(
                 ws, {"method": "login", "params": {"token": self._access_token, "version": 3}}
             )
             self._send(ws, {"method": "sync.snapshot"})
@@ -600,16 +605,17 @@ class HypervoltClient:
     def _lost(self) -> None:
         """Close a connection that failed on its own."""
         if not self.heard:
-            # Closed without a word after the login: perhaps it was the token.
+            # Closed without a reading after the login: perhaps it was the token.
             self._access_token = None
         self.close()
 
     # --- wire helpers -----------------------------------------------------
 
     @staticmethod
-    def _send(ws: HypervoltWebSocket, message: dict[str, Any]) -> None:
-        envelope = {"id": str(int(time.time() * 1_000_000)), **message}
-        ws.send_text(json.dumps(envelope))
+    def _send(ws: HypervoltWebSocket, message: dict[str, Any]) -> str:
+        message_id = str(int(time.time() * 1_000_000))
+        ws.send_text(json.dumps({"id": message_id, **message}))
+        return message_id
 
     @staticmethod
     def _updates(message: Any) -> list[dict[str, Any]]:
@@ -639,15 +645,23 @@ class HypervoltClient:
         # Python's JSON reader accepts NaN and Infinity, which cannot be rounded.
         return isinstance(value, (int, float)) and math.isfinite(value)
 
-    def _apply_message(self, text: str) -> None:
+    @staticmethod
+    def _refuses_login(message: Any, login_id: str | None) -> bool:
+        """The documented refusal, or an error in answer to the login itself. Any
+        other error may concern something this client does not use."""
+        if not isinstance(message, dict):
+            return False
+        result = message.get("result")
+        if isinstance(result, dict) and result.get("authenticated") is False:
+            return True
+        return bool(message.get("error")) and login_id is not None and message.get("id") == login_id
+
+    def _apply_message(self, text: str, login_id: str | None = None) -> None:
         try:
             message = json.loads(text)
         except (ValueError, RecursionError):
             return
-        result = message.get("result") if isinstance(message, dict) else None
-        # Exactly the documented refusal. Any other message, an error included,
-        # may concern something this client does not use.
-        if isinstance(result, dict) and result.get("authenticated") is False:
+        if self._refuses_login(message, login_id):
             raise HypervoltAuthError("Hypervolt refused the login")
         applied = False
         for update in self._updates(message):
@@ -666,6 +680,7 @@ class HypervoltClient:
                 self.state.watt_hours = max(0, round(update["watt_hours"]))
                 applied = True
         if applied:
+            self.heard = True
             self.state.updated_monotonic = time.monotonic()
 
     def poll(self) -> HypervoltState:
@@ -682,15 +697,16 @@ class HypervoltClient:
         if ws is None:
             raise HypervoltError("poll() called before connect()")
         try:
-            # A bound, so that a flood cannot hold the caller.
-            for _ in range(self.max_messages_per_poll):
-                text = ws.poll_recv()
-                if ws.received_frame:
+            # A bound, so that a flood cannot hold the caller. It counts frames,
+            # not messages: pings and pongs are read past inside poll_recv().
+            last_frame = ws.frames_received + self.max_frames_per_poll
+            while ws.frames_received < last_frame:
+                text = ws.poll_recv(last_frame)
+                if ws.frames_received:
                     self.state.last_frame_monotonic = ws.last_frame_monotonic
                 if text is None:
                     break
-                self.heard = True
-                self._apply_message(text)
+                self._apply_message(text, ws.login_id)
         except HypervoltAuthError:
             # As when it closes instead: a fresh token, after a wait.
             self.heard = False
