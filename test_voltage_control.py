@@ -857,6 +857,38 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
             actuator.synchronise_external(1)
         self.assertTrue(actuator.outstanding)
 
+    def test_a_stop_at_the_end_of_start_up_keeps_the_limit_owed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "journal.json"
+            ControllerJournal(path).start("killed", 140, 50, 60, 50, "killed")
+            client = FakeClient()
+            client.raw = 60
+
+            def runtime() -> VoltageControlRuntime:
+                return VoltageControlRuntime(
+                    client, DynamicVoltageConfiguration(enabled=True), 5, path, None, 30
+                )  # type: ignore[arg-type]
+
+            stopping = runtime()
+            start = stopping.journal.start
+
+            def stopped(*arguments: Any, **extra: Any) -> None:
+                stopping.journal_value = start(*arguments, **extra)
+                raise KeyboardInterrupt  # SIGTERM just after the record.
+
+            with patch.object(stopping.journal, "start", stopped):
+                with self.assertRaises(KeyboardInterrupt):
+                    stopping.initialise(reading(0, "Idle"), 0)
+            self.assertIn("baseline restoration deferred", stopping.shutdown()[0])
+
+            following = runtime()
+            following.initialise(reading(0, "Idle"), 0)
+            # Not (60, 60): our own cut as the household's limit, for good.
+            actuator = following.import_actuator
+            self.assertEqual((actuator.baseline_raw, actuator.household_raw), (140, None))
+            following.shutdown()
+            self.assertEqual(client.raw, 140)
+
     def test_a_restart_remembers_every_value_that_may_still_arrive(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "journal.json"

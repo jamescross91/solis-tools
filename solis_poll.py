@@ -2830,7 +2830,10 @@ class VoltageControlRuntime:
             messages.append(f"export: baseline restoration deferred: {self.locked_export_debt}")
         if not self.initialised:
             messages.extend(unrecovered_limits(self.journal))
-        if self.journal_value is not None and not left_reduced:
+        # Not after a stop that landed between start-up's journal record and the
+        # end of start-up: nothing above has looked at the limits then. Marked
+        # clean, the next start would take a reduced one for the household's.
+        if self.initialised and self.journal_value is not None and not left_reduced:
             try:
                 self.journal.mark_clean(
                     self.journal_value,

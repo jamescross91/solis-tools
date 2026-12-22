@@ -42,8 +42,9 @@ versioning](https://semver.org/spec/v2.0.0.html).
   limit set in the Solis app and then left in place for good.
 - A write the inverter refuses is held and tried again instead of dropping the
   connection each time.
-- Stopping before a limit left reduced by an earlier unclean stop has been read
-  says that it is still reduced.
+- Stopping before a limit left reduced by an earlier unclean stop has been read,
+  or before start-up has finished with it, says that it is still reduced, and the
+  next start returns it.
 - Voltage control works on a slow data logger that refuses block reads. Every
   voltage was too old to act on from 2 s a reply.
 - An emergency cut at low voltage brings the battery's charging back in steps.
