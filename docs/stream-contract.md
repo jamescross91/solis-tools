@@ -161,6 +161,9 @@ and not kept, so it shows the gaps Octopus has replanned; use it to know when
 Octopus is dispatching, for example to price a half-hour or plan around the
 car. It is absent from an older poller. After a failed refresh the previous plan is
 kept and `last_error` says why; `fetched_at` is the last successful refresh.
+`last_error` can also come with a new plan, when one of several devices could not
+be read. Under a hub both are the hub's own: when it last read Octopus, up to 15
+minutes ago, and why it has not since.
 `normal_minimum_voltage_v` / `normal_maximum_voltage_v` are the band held
 outside a charge and `charge_minimum_voltage_v` / `charge_maximum_voltage_v`
 the band held during one, lead-in included, so a consumer can say what a

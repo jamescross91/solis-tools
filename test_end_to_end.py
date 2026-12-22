@@ -948,7 +948,7 @@ class OctopusChargeWindowTests(unittest.TestCase):
             plan.write_text(
                 json.dumps(
                     {
-                        "fetched_at": now.isoformat(),
+                        "fetched_at": (now - timedelta(minutes=10)).isoformat(),
                         "planned": [
                             {
                                 "start": (now + timedelta(seconds=60)).isoformat(),
@@ -972,6 +972,11 @@ class OctopusChargeWindowTests(unittest.TestCase):
         schedule = latest_octopus_schedule(samples)
         self.assertEqual(len(schedule["dispatches"]), 1)
         self.assertIsNone(schedule["last_error"])
+        # When the hub read Octopus, not when the poller read the file.
+        self.assertEqual(
+            datetime.fromisoformat(schedule["fetched_at"]),
+            now.replace(microsecond=0) - timedelta(minutes=10),
+        )
 
     def test_a_later_charge_is_reported_without_tightening_the_band(self):
         import tempfile

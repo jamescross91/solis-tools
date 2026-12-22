@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import stat
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from fake_octopus import FAKE_API_KEY, FakeOctopusApi
 from octopus_client import (
@@ -21,13 +23,23 @@ from octopus_client import (
     OctopusClient,
     OctopusCredentials,
     OctopusError,
+    OctopusPlan,
+    OctopusRateLimitError,
     OctopusSchedule,
     OctopusScheduleMonitor,
     merge_windows,
 )
 
 LOGIN = str(Path(__file__).with_name("octopus_login.py"))
+TOO_MANY = ("KT-CT-1199", "Too many requests.")
+NO_DEVICE = ("KT-CT-4340", "Unable to find device for given account.")
 NOW = datetime(2026, 9, 27, 22, 0, tzinfo=timezone.utc)
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
 
 
 def client_for(fake: FakeOctopusApi, **credentials: Any) -> OctopusClient:
@@ -191,6 +203,155 @@ class ClientTests(unittest.TestCase):
         self.assertNotIsInstance(raised.exception, OctopusAuthError)
         self.assertIn("no Intelligent Octopus device", str(raised.exception))
 
+    def test_a_rate_limit_costs_no_token_and_no_repeat(self):
+        """Being told to slow down was answered with a new token and the same
+        query again, more than doubling the requests."""
+        with FakeOctopusApi(devices=("car-1", "charger-2")) as fake:
+            client = client_for(fake)
+            client.read_plan()
+            del fake.queries[:]
+            fake.errors = dict.fromkeys(("devices", "plans"), TOO_MANY)
+            with self.assertRaisesRegex(OctopusRateLimitError, "Too many requests"):
+                client.read_plan()
+            # The device list, and the first plan: the second is not asked for.
+            self.assertEqual(len(fake.queries), 2)
+            self.assertEqual(fake.token_requests, 1)
+            fake.errors.clear()
+            client.read_plan()
+            self.assertEqual(fake.token_requests, 1)
+
+    def test_a_rate_limited_device_listing_is_reported_with_the_plan(self):
+        with FakeOctopusApi() as fake:
+            fake.plan_charge(600, 1800)
+            client = client_for(fake, device_ids=[fake.devices[0]])
+            client.read_plan()
+            del fake.queries[:]
+            fake.refuse_devices = True
+            plan = client.read_plan()
+            self.assertEqual(len(plan.windows), 1)
+            self.assertTrue(plan.rate_limited)
+            self.assertIn("Too many requests", plan.error or "")
+            self.assertEqual(len(fake.queries), 2)
+            self.assertEqual(fake.token_requests, 1)
+
+    def test_http_429_is_a_rate_limit(self):
+        with FakeOctopusApi() as fake:
+            client = client_for(fake)
+            client.read_plan()
+            with patch.object(fake, "handle", return_value=(429, {})):
+                with self.assertRaises(OctopusRateLimitError):
+                    client.read_plan()
+            client.read_plan()
+            self.assertEqual(fake.token_requests, 1)
+
+    def test_a_token_that_could_not_be_had_does_not_blame_the_key(self):
+        with FakeOctopusApi() as fake:
+            for error, kind in (
+                (TOO_MANY, OctopusRateLimitError),
+                (("KT-CT-1000", "Something went wrong."), OctopusError),
+            ):
+                fake.errors["token"] = error
+                with self.subTest(error), self.assertRaises(kind) as raised:
+                    client_for(fake).read_plan()
+                self.assertNotIsInstance(raised.exception, OctopusAuthError)
+                self.assertNotIn("refused the API key", str(raised.exception))
+                self.assertIn(error[1], str(raised.exception))
+
+    def test_a_token_refused_under_an_unknown_code_is_renewed_at_the_next_refresh(self):
+        """Octopus's list of codes is not published, so a token nothing was
+        answered with is not trusted for the rest of its hour."""
+        with FakeOctopusApi() as fake:
+            client = client_for(fake)
+            client.read_plan()
+            fake.errors = dict.fromkeys(("devices", "plans"), ("KT-CT-9999", "No."))
+            with self.assertRaises(OctopusError):
+                client.read_plan()
+            self.assertEqual(fake.token_requests, 1)
+            fake.errors.clear()
+            client.read_plan()
+            self.assertEqual(fake.token_requests, 2)
+
+    def test_a_query_the_schema_no_longer_has_does_not_cost_a_token_each_time(self):
+        with FakeOctopusApi() as fake:
+            client = client_for(fake, device_ids=[fake.devices[0]])
+            fake.errors["devices"] = ("KT-GB-0001", "Cannot query field.")
+            for _ in range(3):
+                self.assertIn("Cannot query field", client.read_plan().error or "")
+            self.assertEqual(fake.token_requests, 1)
+
+    def test_a_token_refused_when_it_is_new_is_not_replaced_again(self):
+        with FakeOctopusApi() as fake:
+            fake.errors["devices"] = ("KT-CT-1111", "Unauthorized.")
+            with self.assertRaisesRegex(OctopusError, "Unauthorized"):
+                client_for(fake).read_plan()
+            self.assertEqual(fake.token_requests, 1)
+
+    def test_a_reply_of_the_wrong_shape_is_an_octopus_error(self):
+        """Anything else at start-up would end the poller."""
+        with FakeOctopusApi() as fake:
+            for reply in (
+                {"data": {"devices": 3}},
+                {"data": {"viewer": [1]}},
+                {"errors": [{"message": "no", "extensions": ["KT-CT-1199"]}]},
+            ):
+                client = client_for(fake)
+                with (
+                    self.subTest(reply),
+                    patch.object(client, "_obtain_token", return_value="token"),
+                    patch.object(fake, "handle", return_value=(200, reply)),
+                    self.assertRaises(OctopusError),
+                ):
+                    client.read_plan()
+
+    def test_one_device_without_a_plan_does_not_lose_the_others(self):
+        with FakeOctopusApi(devices=("old", "car")) as fake:
+            fake.errors["old"] = NO_DEVICE
+            fake.plan_device_charge("car", 600, 1800)
+            plan = client_for(fake).read_plan()
+        self.assertEqual(len(plan.windows), 1)
+        self.assertIn("1 of 2 devices gave no plan: ", plan.error or "")
+        self.assertIn("KT-CT-4340", plan.error or "")
+        self.assertFalse(plan.rate_limited)
+
+    def test_a_device_that_fails_keeps_the_windows_it_last_had(self):
+        """A failure only ever keeps the band narrow for longer."""
+        with FakeOctopusApi(devices=("car", "charger")) as fake:
+            fake.plan_device_charge("car", 600, 1800)
+            fake.plan_device_charge("charger", 7200, 1800, "BOOST")
+            client = client_for(fake)
+            before = client.read_plan()
+            fake.plan_device_charge("charger", 9000, 1800, "BOOST")
+            fake.errors["car"] = NO_DEVICE
+            after = client.read_plan()
+            self.assertEqual(before.windows[0], after.windows[0])
+            self.assertNotEqual(before.windows[1], after.windows[1])
+            # Gone from the account is not a failure.
+            fake.devices = ("charger",)
+            self.assertEqual(len(client.read_plan().windows), 1)
+
+    def test_every_device_failing_fails_the_refresh(self):
+        with FakeOctopusApi(devices=("car", "charger")) as fake:
+            fake.errors["plans"] = NO_DEVICE
+            with self.assertRaisesRegex(OctopusError, "KT-CT-4340"):
+                client_for(fake).read_plan()
+
+    def test_only_a_device_that_cannot_have_a_plan_is_skipped(self):
+        """Octopus may add or rename a state, so one not known is read."""
+        states = {
+            "live": "LIVE",
+            "testing": "TEST_CHARGE_IN_PROGRESS",
+            "new": "SOMETHING_NEW",
+            "none": None,
+            "gone": "RETIRED",
+            "waiting": "AUTHENTICATION_PENDING",
+            "failed": "AUTHENTICATION_FAILED",
+        }
+        with FakeOctopusApi(devices=tuple(states)) as fake:
+            fake.device_states = dict(states)
+            client = client_for(fake)
+            self.assertIsNone(client.read_plan().error)
+        self.assertEqual(client.credentials.device_ids, ["live", "testing", "new", "none"])
+
     def test_a_refused_key_is_an_auth_error(self):
         with FakeOctopusApi() as fake:
             fake.refuse_key = True
@@ -236,18 +397,18 @@ class ScheduleTests(unittest.TestCase):
 
 
 class FakeClient:
-    """Scripted planned_dispatches results, for driving the monitor's rules."""
+    """Scripted plans, for driving the monitor's rules."""
 
     timeout = 1.0
 
     def __init__(self) -> None:
-        self.results: list[list[ChargeWindow] | Exception] = []
+        self.results: list[list[ChargeWindow] | OctopusPlan | Exception] = []
 
-    def planned_dispatches(self) -> list[ChargeWindow]:
+    def read_plan(self) -> OctopusPlan:
         result = self.results.pop(0)
         if isinstance(result, Exception):
             raise result
-        return list(result)
+        return result if isinstance(result, OctopusPlan) else OctopusPlan(tuple(result))
 
 
 class MonitorTests(unittest.TestCase):
@@ -322,6 +483,37 @@ class MonitorTests(unittest.TestCase):
         client.results = [[window(-60, -1), window(60, 90)]]
         self.assertEqual(monitor.refresh().windows, (window(60, 90),))
 
+    def test_a_refused_key_keeps_the_known_dispatches_too(self):
+        client, now = FakeClient(), [NOW]
+        monitor = self.monitor(client, now)
+        client.results = [[window(30, 90)]]
+        monitor.refresh()
+        monitor.publish_error("Octopus refused the API key")
+        self.assertEqual(monitor.snapshot().windows, (window(30, 90),))
+        self.assertEqual(monitor.snapshot().dispatches, (window(30, 90),))
+
+    def test_a_rate_limit_is_waited_out_for_longer_each_time(self):
+        client, now = FakeClient(), [NOW]
+        monitor = self.monitor(client, now)
+        limited = OctopusRateLimitError("Too many requests")
+        partly = OctopusPlan((window(30, 90),), error="Too many requests", rate_limited=True)
+        client.results = [limited, partly, limited, limited, limited, OctopusError("503"), []]
+        delays = []
+        while client.results:
+            monitor.refresh()
+            delays.append(monitor._delay_s())
+        self.assertEqual(delays, [180, 360, 720, 900, 900, 180, 180])
+
+    def test_a_partly_read_plan_is_used_and_says_what_is_missing(self):
+        client, now = FakeClient(), [NOW]
+        monitor = self.monitor(client, now)
+        client.results = [OctopusPlan((window(30, 90),), error="1 of 2 devices gave no plan")]
+        schedule = monitor.refresh()
+        self.assertEqual(schedule.windows, (window(30, 90),))
+        self.assertEqual(schedule.last_error, "1 of 2 devices gave no plan")
+        self.assertEqual(monitor.consecutive_failures, 0)
+        self.assertEqual(monitor._delay_s(), 180)
+
     def test_the_background_thread_publishes_and_stops(self):
         with FakeOctopusApi() as fake:
             fake.plan_charge(0, 600)
@@ -394,6 +586,30 @@ class HubPlanFileTests(unittest.TestCase):
         with self.assertRaisesRegex(OctopusError, "cannot read"):
             self.source.planned_dispatches()
 
+    def test_the_plan_carries_the_hubs_own_time_and_error(self):
+        monitor = OctopusScheduleMonitor(self.source, lead_time_s=300, clock=lambda: self.now[0])
+        self.write(-10, [window(30, 90)], error="Octopus answered HTTP 429")
+        schedule = monitor.refresh()
+        self.assertEqual(schedule.fetched_at, NOW - timedelta(minutes=10))
+        self.assertEqual(schedule.last_error, "Octopus answered HTTP 429")
+        self.assertEqual(schedule.windows, (window(30, 90),))
+
+    def test_an_unchanged_file_publishes_nothing_new(self):
+        """The stream sends the plan again whenever the snapshot is replaced."""
+        monitor = OctopusScheduleMonitor(self.source, lead_time_s=300, clock=lambda: self.now[0])
+        self.write(-1, [window(30, 60), window(60, 90)])
+        first = monitor.refresh()
+        self.now[0] = NOW + timedelta(seconds=15)
+        self.assertIs(monitor.refresh(), first)
+        self.now[0] = NOW + timedelta(minutes=16)
+        stale = monitor.refresh()
+        self.assertIsNot(stale, first)
+        self.assertIs(monitor.refresh(), stale)
+        # One slot of the merged charge has ended, so what is planned changed.
+        self.write(60, [window(30, 60), window(60, 90)])
+        self.now[0] = NOW + timedelta(minutes=61)
+        self.assertEqual(monitor.refresh().dispatches, (window(60, 90),))
+
     def test_the_monitor_keeps_the_last_plan_when_the_file_goes_stale(self):
         monitor = OctopusScheduleMonitor(self.source, lead_time_s=300, clock=lambda: self.now[0])
         self.write(-1, [window(30, 90)])
@@ -405,7 +621,9 @@ class HubPlanFileTests(unittest.TestCase):
 
 
 class LoginTests(unittest.TestCase):
-    def run_login(self, fake: FakeOctopusApi, path: Path, key: str, *extra: str):
+    def run_login(
+        self, fake: FakeOctopusApi, path: Path, key: str, *extra: str, stdin: str | None = None
+    ):
         return subprocess.run(
             [
                 sys.executable,
@@ -419,11 +637,13 @@ class LoginTests(unittest.TestCase):
                 "--insecure",
                 *extra,
             ],
-            input=key + "\n",
+            input=key + "\n" if stdin is None else stdin,
             capture_output=True,
             text=True,
             timeout=10,
             check=False,
+            # As the hub runs it: no terminal for getpass to prefer to stdin.
+            start_new_session=True,
         )
 
     def test_a_valid_key_is_saved_with_the_discovered_account_and_device(self):
@@ -492,6 +712,53 @@ class LoginTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn("error: Octopus refused the API key", result.stderr)
             self.assertFalse(path.exists())
+
+    def test_a_device_without_a_plan_does_not_block_sign_in(self):
+        for failing in ("old", "plans"):
+            with (
+                self.subTest(failing),
+                tempfile.TemporaryDirectory() as directory,
+                FakeOctopusApi(devices=("old", "car")) as fake,
+            ):
+                fake.errors[failing] = NO_DEVICE
+                path = Path(directory) / "octopus.json"
+                result = self.run_login(fake, path, FAKE_API_KEY)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(result.stdout.startswith("Saved Octopus credentials"))
+                self.assertIn("KT-CT-4340", result.stdout)
+                self.assertEqual(OctopusCredentials.load(path).device_ids, ["old", "car"])
+
+    def test_a_rate_limit_at_sign_in_does_not_blame_the_key(self):
+        with tempfile.TemporaryDirectory() as directory, FakeOctopusApi() as fake:
+            fake.errors["token"] = TOO_MANY
+            path = Path(directory) / "octopus.json"
+            result = self.run_login(fake, path, FAKE_API_KEY)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("Too many requests", result.stderr.splitlines()[-1])
+            self.assertNotIn("refused the API key", result.stderr)
+            self.assertFalse(path.exists())
+
+    def test_every_failure_ends_with_an_error_line(self):
+        """The sign-in forms show the last line that starts with `error: `."""
+        with tempfile.TemporaryDirectory() as directory, FakeOctopusApi() as fake:
+            file = Path(directory) / "file"
+            file.write_text("")
+            good = Path(directory) / "octopus.json"
+            closed = type("Closed", (), {"port": free_port()})
+            for name, result, wanted in (
+                ("save", self.run_login(fake, file / "octopus.json", FAKE_API_KEY), "cannot write"),
+                ("folder", self.run_login(fake, Path(directory), FAKE_API_KEY), "cannot write"),
+                ("offline", self.run_login(closed, good, FAKE_API_KEY), "unreachable"),
+                ("key as path", self.run_login(fake, Path(FAKE_API_KEY), "x"), "not a file path"),
+                ("nothing typed", self.run_login(fake, good, FAKE_API_KEY, stdin=""), "typed"),
+            ):
+                with self.subTest(name):
+                    self.assertNotEqual(result.returncode, 0)
+                    last = result.stderr.splitlines()[-1]
+                    self.assertTrue(last.startswith("error: "), result.stderr)
+                    self.assertIn(wanted, last)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertNotIn(FAKE_API_KEY, result.stdout + result.stderr)
 
     def test_a_malformed_key_is_rejected_before_any_request(self):
         with tempfile.TemporaryDirectory() as directory, FakeOctopusApi() as fake:

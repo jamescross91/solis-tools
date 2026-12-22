@@ -28,8 +28,22 @@ import argparse
 import getpass
 import sys
 from pathlib import Path
+from typing import NoReturn
 
-from octopus_client import OctopusClient, OctopusCredentials, OctopusError
+from octopus_client import (
+    OctopusAuthError,
+    OctopusClient,
+    OctopusCredentials,
+    OctopusError,
+)
+
+
+class LoginParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        # argparse puts the program's name first, and the sign-in forms look
+        # for a line that starts with "error: ".
+        self.print_usage(sys.stderr)
+        self.exit(2, f"error: {message}\n")
 
 
 def credentials_path(value: str) -> Path:
@@ -45,9 +59,23 @@ def credentials_path(value: str) -> Path:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
-    )
+    """However this ends, the reason is the last line, starting "error: "."""
+    try:
+        return sign_in()
+    except KeyboardInterrupt:
+        print("\nerror: cancelled", file=sys.stderr)
+        return 130
+    except EOFError:
+        print("\nerror: no API key was typed", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        # Only the kind: the text of a surprise could quote the key.
+        print(f"error: unexpected {type(exc).__name__}; nothing was saved", file=sys.stderr)
+        return 1
+
+
+def sign_in() -> int:
+    parser = LoginParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
         "--credentials",
         type=credentials_path,
@@ -91,16 +119,34 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
-        planned = client.planned_dispatches()
+        # The key, the account and its devices are confirmed by now. A plan
+        # that cannot be read is no reason to refuse them: solis-poll retries.
+        try:
+            plan = client.read_plan()
+            found = f"{len(plan.windows)} planned charge slot(s)"
+            missing = plan.error
+        except OctopusAuthError:
+            raise
+        except OctopusError as exc:
+            found, missing = "no readable charge plan", str(exc)
     except OctopusError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    credentials.save(args.credentials)
+    try:
+        credentials.save(args.credentials)
+    except OSError as exc:
+        print(
+            f"error: cannot write {args.credentials}: {exc.strerror or type(exc).__name__}",
+            file=sys.stderr,
+        )
+        return 1
     print(
         f"Saved Octopus credentials for account {credentials.account_number}, "
         f"device(s) {', '.join(credentials.device_ids)}, to {args.credentials}"
     )
-    print(f"Octopus currently has {len(planned)} planned charge slot(s) for the account.")
+    print(f"Octopus currently has {found} for the account.")
+    if missing:
+        print(f"Some of it could not be read, and will be tried again: {missing}")
     return 0
 
 

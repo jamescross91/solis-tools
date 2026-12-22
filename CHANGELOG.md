@@ -25,8 +25,23 @@ versioning](https://semver.org/spec/v2.0.0.html).
   polls that carried one reached the voltage controller late. No read is wider
   than before, and a logger that refuses the block is polled as it was.
 
+- An Octopus rate limit is waited out for longer each time, up to 15 minutes, and
+  the plan already read is used meanwhile.
+
 ### Fixed
 
+- "Too many requests" from Octopus is no longer answered with a new token and the
+  same query again, which more than doubled the requests. Only a refused token is
+  replaced, and a refused token request says that the API key was refused only
+  when it was. The plan as Octopus sent it (`dispatches`) is kept after such a
+  failure, as the windows already were.
+- One Octopus device without a plan, such as an old car still listed on the
+  account, no longer loses the plan of every other one or stops `octopus-login`
+  from saving the key. Retired devices and unfinished enrolments are left out.
+- Under a Wattlark hub, `octopus_schedule.fetched_at` is when the hub last read
+  Octopus, not when the monitor last read the hub's file, and the hub's error is
+  passed on at once instead of after 15 minutes. An unchanged plan is no longer
+  sent again every 15 seconds.
 - A limit the controller has changed always goes back to the household's own,
   or the monitor says that it has not. It could be left reduced for good after
   a sample that arrived a little late, an emergency on the other limit, one
