@@ -26,35 +26,113 @@ public enum HubHTTPError: Error, Equatable, LocalizedError {
 }
 
 /// The seam between the HTTP calls and URLSession, for tests.
+///
+/// An app may also send requests of its own through one of these, for a route
+/// this package has no client for. URLSessionHTTPTransport makes the hub prove
+/// itself first, so such a request needs only `auth.headers(for:)` on it.
 public protocol HubHTTPTransport: Sendable {
+    /// For an address the person gave.
     func fetch(_ request: URLRequest) async throws -> (Data, HTTPURLResponse)
+    /// For any endpoint. One found on the network has more to prove than one
+    /// the person typed, and only the endpoint says which it is.
+    func fetch(_ request: URLRequest, for endpoint: HubEndpoint) async throws -> (Data, HTTPURLResponse)
 }
 
-/// A class rather than a struct so the session it owns can be invalidated
+extension HubHTTPTransport {
+    public func fetch(
+        _ request: URLRequest, for endpoint: HubEndpoint
+    ) async throws -> (Data, HTTPURLResponse) {
+        try await fetch(request)
+    }
+}
+
+/// Every request over http waits until the hub at that address has proved it
+/// holds the request's bearer token, and is not sent if it does not; see
+/// HubProver. It then throws a HubIdentityError.
+///
+/// A class rather than a struct so the sessions it owns can be invalidated
 /// when the last reference goes; each history client builds one.
 public final class URLSessionHTTPTransport: HubHTTPTransport {
-    private let session: URLSession
+    private let secure = HubSession.make(HubSession.standard())
+    private let direct = HubSession.make(HubSession.direct())
+    private let prover = HubProver.shared
 
-    public init() {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.waitsForConnectivity = false
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        // Each request carries its own deadline; this is only a backstop.
-        configuration.timeoutIntervalForRequest = 60
-        session = URLSession(
-            configuration: configuration, delegate: RefuseRedirectsDelegate(), delegateQueue: nil
-        )
-    }
+    public init() {}
 
     deinit {
-        // The session retains its delegate until it is invalidated.
-        session.finishTasksAndInvalidate()
+        // A session retains its delegate until it is invalidated.
+        secure.finishTasksAndInvalidate()
+        direct.finishTasksAndInvalidate()
     }
 
     public func fetch(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw HubHTTPError.invalidResponse }
-        return (data, http)
+        try await fetch(request, isDiscovered: false)
+    }
+
+    public func fetch(
+        _ request: URLRequest, for endpoint: HubEndpoint
+    ) async throws -> (Data, HTTPURLResponse) {
+        try await fetch(request, isDiscovered: endpoint.requiresProof)
+    }
+
+    private func fetch(
+        _ request: URLRequest, isDiscovered: Bool
+    ) async throws -> (Data, HTTPURLResponse) {
+        try await prover.fetch(
+            request, isDiscovered: isDiscovered,
+            secure: { [secure] in try await HubSession.data(for: $0, in: secure) },
+            direct: { [direct] in try await HubSession.data(for: $0, in: direct) }
+        )
+    }
+}
+
+/// The same check in front of another transport, so that a test can play a hub
+/// or an impostor and see exactly what an app would have sent it.
+public final class HubProvingTransport: HubHTTPTransport {
+    private let wrapped: any HubHTTPTransport
+    private let prover: HubProver
+
+    /// `addresses` gives a name's numeric addresses in place of the system's
+    /// lookup, which a test should not depend on.
+    public convenience init(
+        wrapping transport: any HubHTTPTransport,
+        addresses: (@Sendable (String) async throws -> [String])? = nil
+    ) {
+        let ask: HubProver.Fetch = { try await transport.fetch($0) }
+        guard let addresses else {
+            self.init(wrapping: transport, prover: HubProver(ask: ask))
+            return
+        }
+        self.init(wrapping: transport, prover: HubProver(ask: ask, lookUp: { host, family in
+            // Everything at once: the addresses say themselves which kind they are.
+            guard family == .ipv4 else { return [] }
+            return try await addresses(host).compactMap { HubAddress($0) }
+        }))
+    }
+
+    init(wrapping transport: any HubHTTPTransport, prover: HubProver) {
+        wrapped = transport
+        self.prover = prover
+    }
+
+    public func fetch(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        try await fetch(request, isDiscovered: false)
+    }
+
+    public func fetch(
+        _ request: URLRequest, for endpoint: HubEndpoint
+    ) async throws -> (Data, HTTPURLResponse) {
+        try await fetch(request, isDiscovered: endpoint.requiresProof)
+    }
+
+    private func fetch(
+        _ request: URLRequest, isDiscovered: Bool
+    ) async throws -> (Data, HTTPURLResponse) {
+        try await prover.fetch(
+            request, isDiscovered: isDiscovered,
+            secure: { [wrapped] in try await wrapped.fetch($0) },
+            direct: { [wrapped] in try await wrapped.fetch($0) }
+        )
     }
 }
 
@@ -107,7 +185,7 @@ struct HubRESTCore: Sendable {
     }
 
     private func perform<T: Decodable>(_ request: URLRequest, as type: T.Type) async throws -> T {
-        let (data, response) = try await transport.fetch(request)
+        let (data, response) = try await transport.fetch(request, for: endpoint)
         guard response.statusCode == 200 else {
             // The hub explains a refused change; 401 and 429 carry no body and
             // keep their generic descriptions.
@@ -192,10 +270,6 @@ public enum HubConnectionTester {
                 timeout: configuration.connectTimeout(for: endpoint.kind)
             )
             do {
-                try await HubIdentity.verifyIfNeeded(
-                    endpoint, auth: auth, transport: transport,
-                    timeout: configuration.connectTimeout(for: endpoint.kind)
-                )
                 return HubConnectionTestResult(endpoint: endpoint, status: try await client.status())
             } catch {
                 attempts.append((endpoint, error.localizedDescription))

@@ -26,38 +26,30 @@ public protocol HubTransport: Sendable {
     func open(_ endpoint: HubEndpoint, headers: [String: String]) async throws -> any HubSocket
 }
 
-/// Refuses every redirect. URLSession would otherwise follow one and carry the
-/// bearer token and Cloudflare headers to whatever host it names, so a hub
-/// that answers with a redirect is reported as a failure instead.
-final class RefuseRedirectsDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping @Sendable (URLRequest?) -> Void
-    ) {
-        completionHandler(nil)
-    }
-}
-
+/// The live stream's connections. Over http the hub must prove itself first,
+/// so `open` can throw a HubIdentityError, and the request goes to the address
+/// that did; see HubProver.
 public final class URLSessionHubTransport: HubTransport {
-    private let session: URLSession
+    typealias Dial = @Sendable (URLRequest, URLSession) -> any HubSocket
 
-    public init() {
-        let configuration = URLSessionConfiguration.ephemeral
-        // HubClient owns reconnection and its own timeouts; a session that
-        // quietly waits for connectivity would hide an unreachable hub.
-        configuration.waitsForConnectivity = false
-        configuration.timeoutIntervalForRequest = 60
-        session = URLSession(
-            configuration: configuration, delegate: RefuseRedirectsDelegate(), delegateQueue: nil
-        )
+    private let secure = HubSession.make(HubSession.standard())
+    private let direct = HubSession.make(HubSession.direct())
+    private let prover: HubProver
+    private let dial: Dial
+
+    public convenience init() {
+        self.init(prover: .shared)
+    }
+
+    init(prover: HubProver, dial: @escaping Dial = URLSessionHubTransport.dial) {
+        self.prover = prover
+        self.dial = dial
     }
 
     deinit {
-        // The session retains its delegate until it is invalidated.
-        session.finishTasksAndInvalidate()
+        // A session retains its delegate until it is invalidated.
+        secure.finishTasksAndInvalidate()
+        direct.finishTasksAndInvalidate()
     }
 
     public func open(_ endpoint: HubEndpoint, headers: [String: String]) async throws -> any HubSocket {
@@ -65,6 +57,24 @@ public final class URLSessionHubTransport: HubTransport {
         for (name, value) in headers {
             request.setValue(value, forHTTPHeaderField: name)
         }
+        switch endpoint.baseURL.scheme?.lowercased() {
+        case "https":
+            return dial(request, secure)
+        case "http":
+            do {
+                return try await prover.open(request, for: endpoint) { dial($0, direct) }
+            } catch let error as URLError {
+                // In the words a failed connection has always been reported in.
+                throw error.code == .timedOut
+                    ? HubTransportError.timedOut
+                    : HubTransportError.connectionFailed(error.localizedDescription)
+            }
+        default:
+            throw URLError(.unsupportedURL)
+        }
+    }
+
+    private static let dial: Dial = { request, session in
         let task = session.webSocketTask(with: request)
         // A snapshot carrying the event log and an Octopus plan is far below
         // this, but the default of 1 MiB is not a limit worth meeting.
