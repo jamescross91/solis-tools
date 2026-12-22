@@ -147,6 +147,10 @@ class FakeHypervoltCloud:
             self._sync_conns = []
         for connection in connections:
             try:
+                # Closing alone sends nothing while the serving thread is
+                # blocked reading this socket, so the client never noticed and
+                # the dropped-connection test failed at random.
+                connection.shutdown(socket.SHUT_RDWR)
                 connection.close()
             except OSError:
                 pass
@@ -273,15 +277,17 @@ class FakeHypervoltCloud:
         accept = base64.b64encode(
             hashlib.sha1((key + _WEBSOCKET_GUID).encode("ascii")).digest()
         ).decode("ascii")
-        connection.sendall(
-            (
-                "HTTP/1.1 101 Switching Protocols\r\n"
-                "Upgrade: websocket\r\n"
-                "Connection: Upgrade\r\n"
-                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
-            ).encode("ascii")
-        )
+        # Registered under the same lock as the reply, or a client that acts on
+        # the reply at once can drop or push to a list this is not yet in.
         with self._lock:
+            connection.sendall(
+                (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                ).encode("ascii")
+            )
             self._sync_conns.append(connection)
         try:
             reader = _BufferedSocket(connection)
