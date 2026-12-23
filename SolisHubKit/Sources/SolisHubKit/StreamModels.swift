@@ -285,6 +285,10 @@ public struct HypervoltActuatorDetails: Decodable, Sendable {
     public let chargingPowerKw: Double?
     public let sessionEnergyKwh: Double?
     public let telemetryAgeS: Double?
+    /// Seconds since the link to the charger last delivered anything, a
+    /// keepalive reply included. Small while `telemetryAgeS` is large means a
+    /// quiet charger, not a lost one.
+    public let lastFrameAgeS: Double?
 }
 
 public struct VoltageControlDailySummary: Decodable, Sendable {

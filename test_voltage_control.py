@@ -1,15 +1,30 @@
 from __future__ import annotations
 
+import errno
 import json
+import os
 import sqlite3
 import tempfile
 import time
 import unittest
 from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
-from solis_poll import ImportLimitActuator, Reading, VoltageControlRuntime, VoltageHistoryStore
+from hypervolt_client import HypervoltState
+from solis_poll import (
+    HypervoltCurrentActuator,
+    HypervoltLink,
+    ImportLimitActuator,
+    Reading,
+    VoltageControlRuntime,
+    VoltageHistoryStore,
+    WriteNotTaken,
+    control_event,
+)
 from voltage_control import (
     ControlAction,
     ControllerJournal,
@@ -17,6 +32,7 @@ from voltage_control import (
     DynamicVoltageController,
     ExportControlValidation,
     GridTelemetrySample,
+    JournalError,
     OperatingStateDetector,
     VoltageControlState,
     VoltageFilter,
@@ -486,7 +502,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(rising.desired_limit_w, 10_200)
         self.assertEqual(controller.import_demand_ceiling_w, 13_000)
 
-    def test_manual_import_limit_reanchors_headroom_and_continues_from_there(self):
+    def test_manual_import_limit_reanchors_headroom_and_is_never_exceeded(self):
         controller = self.controller(
             maximum_import_w=22_000,
             import_headroom_w=2_000,
@@ -505,10 +521,12 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(held.action, ControlAction.HOLDING)
         self.assertEqual(held.desired_limit_w, 16_000)
 
-        rising = controller.evaluate(sample(7, voltage=220, grid_kw=-14), 16_000, 5_000)
-        self.assertEqual(rising.action, ControlAction.INCREASING)
-        self.assertEqual(rising.desired_limit_w, 16_200)
-        self.assertEqual(controller.import_demand_ceiling_w, 17_000)
+        # The household chose 16 kW. Demand for more used to take it to 16.2.
+        more = controller.evaluate(sample(7, voltage=220, grid_kw=-15.9), 16_000, 5_000)
+        self.assertEqual(more.action, ControlAction.HOLDING)
+        self.assertEqual(more.desired_limit_w, 16_000)
+        self.assertEqual(more.reason, "maximum permitted import of 16 kW reached")
+        self.assertEqual(controller.import_demand_ceiling_w, 16_000)
 
     def test_import_ceiling_excludes_demand_released_by_its_own_command(self):
         controller = self.controller(
@@ -530,10 +548,22 @@ class ControllerTests(unittest.TestCase):
 
     def test_raw_boundary_causes_immediate_emergency_reduction(self):
         controller = DynamicVoltageController(DynamicVoltageConfiguration(enabled=True))
-        decision = controller.evaluate(sample(0, 215), 10_000, 5_000)
+        decision = controller.evaluate(sample(0, 215, grid_kw=-9), 10_000, 5_000)
         self.assertEqual(decision.state, VoltageControlState.EMERGENCY_LOW_VOLTAGE)
         self.assertTrue(decision.emergency)
-        self.assertEqual(decision.desired_limit_w, 8_000)
+        # 2 kW off what is imported, so the first cut already moves the voltage.
+        self.assertEqual(decision.desired_limit_w, 7_000)
+
+    def test_an_emergency_cut_counts_from_the_import_only_until_the_inverter_follows(self):
+        controller = DynamicVoltageController(DynamicVoltageConfiguration(enabled=True))
+        first = controller.evaluate(sample(0, 214, grid_kw=-9), 14_000, 5_000)
+        self.assertEqual(first.desired_limit_w, 7_000)
+        # Half a second on the import is still falling towards 7 kW. Counting
+        # from it, or from a dip below the limit, would race to the floor.
+        falling = controller.evaluate(sample(0.5, 214, grid_kw=-4), 7_000, 5_000)
+        self.assertEqual(falling.desired_limit_w, 5_000)
+        settled = controller.evaluate(sample(6, 214, grid_kw=-4), 5_000, 5_000)
+        self.assertEqual(settled.desired_limit_w, 2_000)
 
     def test_settle_suppresses_increases_but_not_safety_reductions(self):
         controller = self.controller()
@@ -681,10 +711,24 @@ class ControllerTests(unittest.TestCase):
 
 
 class FakeClient:
+    modbus_exception = ConnectionError
+
     def __init__(self):
         self.raw = 100
         self.export_raw = 50
         self.writes: list[int] = []
+        self.meter_voltage: float | None = 220.0
+        self.meter_reads = 0
+        self.link_up = True
+
+    def read_grid_meter(self) -> tuple[float | None, float, float]:
+        if not self.link_up:
+            raise ConnectionError("no answer")
+        self.meter_reads += 1
+        return self.meter_voltage, -2.0, time.monotonic()
+
+    def limit_retries(self, retries: int) -> None:
+        pass
 
     def read_peak_shaving_limit_raw(self) -> int:
         return self.raw
@@ -751,7 +795,184 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
         self.assertIsNone(actuator.uncertain_raw)
         self.assertEqual(client.writes, [90])
 
+    def test_two_unanswered_writes_are_both_remembered_as_ours(self):
+        """The first of them arrived and the second did not. Remembering only
+        the last made the first look like a limit set by the household."""
+        client = FakeClient()
+        actuator = ImportLimitActuator(client, 1_000, 14_000, 5)  # type: ignore[arg-type]
+        actuator.capture()
+        with patch.object(
+            client, "read_peak_shaving_limit_raw", side_effect=ConnectionError("no answer")
+        ):
+            with self.assertRaises(ConnectionError):
+                actuator.command(8_000, 0, emergency=True)
+            with patch.object(client, "set_peak_shaving_limit_raw", side_effect=ConnectionError):
+                with self.assertRaises(ConnectionError):
+                    actuator.command(6_000, 1, emergency=True)
+        self.assertEqual(client.raw, 80)
+        self.assertIsNone(actuator.synchronise_external(500))
+        self.assertEqual((actuator.baseline_raw, actuator.commanded_w), (100, 8_000))
+        self.assertEqual(actuator.restore(501), (True, "captured baseline restored"))
+        self.assertEqual(client.raw, 100)
+        self.assertFalse(actuator.outstanding)
+        # And from here on 6 kW is the household's to set.
+        client.raw = 60
+        self.assertEqual(actuator.synchronise_external(502), (100, 60))
+
+    def test_a_later_shallower_cut_does_not_take_back_a_deeper_one(self):
+        client = FakeClient()
+        actuator = ImportLimitActuator(client, 1_000, 14_000, 5)  # type: ignore[arg-type]
+        actuator.capture()
+        with patch.object(client, "read_peak_shaving_limit_raw", return_value=100):
+            for watts, now in ((6_000, 0.0), (8_000, 0.5)):
+                with self.assertRaises(WriteNotTaken):
+                    actuator.command(watts, now, emergency=True)
+        self.assertEqual(client.writes, [60, 60])
+
+    def test_an_emergency_asks_again_past_a_bound_the_inverter_stopped_at(self):
+        """The bound is only a guess: the household may have set that value in
+        between, and five minutes is too long to go without a cut."""
+        client = FakeClient()
+        actuator = ImportLimitActuator(client, 1_000, 14_000, 5)  # type: ignore[arg-type]
+        actuator.capture()
+        with patch.object(client, "read_peak_shaving_limit_raw", return_value=80):
+            self.assertTrue(actuator.command(6_000, 0, emergency=True)[0])
+        client.raw = 80
+        self.assertFalse(actuator.command(6_000, 5, emergency=True)[0])
+        self.assertTrue(actuator.command(6_000, 16, emergency=True)[0])
+        self.assertEqual(client.writes, [60, 60])
+
+    def test_a_stop_while_a_write_is_being_settled_leaves_it_outstanding(self):
+        client = FakeClient()
+        actuator = ImportLimitActuator(client, 1_000, 14_000, 5)  # type: ignore[arg-type]
+        actuator.capture()
+        with patch.object(
+            client, "read_peak_shaving_limit_raw", side_effect=[100, ConnectionError("lost")]
+        ):
+            with self.assertRaises(ConnectionError):
+                actuator.command(8_000, 0)
+
+        def stopped(_: int) -> None:
+            raise KeyboardInterrupt  # SIGTERM during the journal's fsync.
+
+        actuator.after_write = stopped
+        with self.assertRaises(KeyboardInterrupt):
+            actuator.synchronise_external(1)
+        self.assertTrue(actuator.outstanding)
+
+    def test_a_stop_at_the_end_of_start_up_keeps_the_limit_owed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "journal.json"
+            ControllerJournal(path).start("killed", 140, 50, 60, 50, "killed")
+            client = FakeClient()
+            client.raw = 60
+
+            def runtime() -> VoltageControlRuntime:
+                return VoltageControlRuntime(
+                    client, DynamicVoltageConfiguration(enabled=True), 5, path, None, 30
+                )  # type: ignore[arg-type]
+
+            stopping = runtime()
+            start = stopping.journal.start
+
+            def stopped(*arguments: Any, **extra: Any) -> None:
+                stopping.journal_value = start(*arguments, **extra)
+                raise KeyboardInterrupt  # SIGTERM just after the record.
+
+            with patch.object(stopping.journal, "start", stopped):
+                with self.assertRaises(KeyboardInterrupt):
+                    stopping.initialise(reading(0, "Idle"), 0)
+            self.assertIn("baseline restoration deferred", stopping.shutdown()[0])
+
+            following = runtime()
+            following.initialise(reading(0, "Idle"), 0)
+            # Not (60, 60): our own cut as the household's limit, for good.
+            actuator = following.import_actuator
+            self.assertEqual((actuator.baseline_raw, actuator.household_raw), (140, None))
+            following.shutdown()
+            self.assertEqual(client.raw, 140)
+
+    def test_a_restart_remembers_every_value_that_may_still_arrive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "journal.json"
+            sent = {"unsettled_import_raws": [80], "pending_import_raw": 60}
+            ControllerJournal(path).start(
+                "old", 100, 50, 100, 50, "old", **sent, import_voltage_cut=True
+            )
+            client = FakeClient()
+            client.raw = 80  # The first of the two arrived.
+            for _ in range(2):  # The first of these is killed before it writes.
+                runtime = VoltageControlRuntime(
+                    client, DynamicVoltageConfiguration(enabled=True), 5, path, None, 30
+                )  # type: ignore[arg-type]
+                runtime.initialise(reading(0, "Idle"), 0)
+                self.assertEqual(runtime.import_actuator.baseline_raw, 100)
+                self.assertTrue(runtime.controller.holds_cut("import", 1))
+                runtime.journal.close()
+            runtime.shutdown()
+            self.assertEqual(client.raw, 100)
+
+    def test_stopping_before_the_limits_are_read_says_what_is_still_owed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "journal.json"
+            ControllerJournal(path).start("old", 100, 50, 60, 50, "old")
+            before = path.read_bytes()
+            messages = VoltageControlRuntime(
+                FakeClient(),  # type: ignore[arg-type]
+                DynamicVoltageConfiguration(enabled=True),
+                5,
+                path,
+                None,
+                30,
+            ).shutdown()
+            self.assertEqual(len(messages), 1)
+            self.assertIn("import: baseline restoration deferred", messages[0])
+            self.assertIn("return it to 10 kW", messages[0])
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_an_export_limit_behind_a_locked_gate_stays_owed(self):
+        """Without the validation record nothing may write it, and starting
+        again used to record the reduced limit as the household's."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "journal.json"
+            ControllerJournal(path).start("old", 100, 50, 100, 10, "old")
+            client = FakeClient()
+            client.export_raw = 10
+
+            def run(validated: bool) -> list[str]:
+                runtime = VoltageControlRuntime(
+                    client,  # type: ignore[arg-type]
+                    DynamicVoltageConfiguration(
+                        enabled=True, export_enabled=validated, export_control_validated=validated
+                    ),
+                    5,
+                    path,
+                    None,
+                    30,
+                )
+                runtime.update(reading(0, "Idle"), time.monotonic(), time.time())
+                return runtime.shutdown()
+
+            for _ in range(2):
+                self.assertIn("export: baseline restoration deferred", run(False)[0])
+                self.assertEqual(client.export_raw, 10)
+            run(True)
+            self.assertEqual(client.export_raw, 50)
+            self.assertEqual(run(False), [])
+
+    def test_no_thread_for_a_sign_in_is_not_the_end_of_the_monitor(self):
+        client: Any = SimpleNamespace(state=HypervoltState())
+        actuator = HypervoltCurrentActuator(client, 6, 32, 5)
+        link = HypervoltLink(client, actuator)
+        with patch("threading.Thread.start", side_effect=RuntimeError("can't start")):
+            link.poll(0)
+            link.poll(0.5)
+        self.assertFalse(link.connecting)
+        self.assertIn("can't start", actuator.last_error or "")
+        self.assertGreaterEqual(link.not_before, 1)
+
     def test_expired_voltage_during_capture_prevents_recovery_write(self):
+        # Start-up only reads; the restore waits for a voltage it can judge.
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "journal.json"
             ControllerJournal(path).start("old", 100, 50, 90, 50, "old")
@@ -761,10 +982,12 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
                 client, DynamicVoltageConfiguration(enabled=True), 5, path, None, 30
             )  # type: ignore[arg-type]
             runtime.last_meter_monotonic = time.monotonic() - 8
-            with self.assertRaisesRegex(ConnectionError, "expired"):
-                runtime.initialise(reading(0, "Idle"), time.monotonic())
+            runtime.initialise(reading(0, "Idle"), time.monotonic())
             self.assertEqual(client.writes, [])
-            runtime.shutdown()
+            client.link_up = False
+            messages = runtime.shutdown()
+            self.assertEqual(client.writes, [])
+            self.assertIn("baseline restoration failed", messages[0])
 
     def test_sensitivity_ignores_limit_changes_without_measured_power_response(self):
         controller = DynamicVoltageController(
@@ -820,9 +1043,12 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
             runtime.update(reading(0, "Idle"), time.monotonic(), time.time())
             runtime.import_actuator.command(9_000, time.monotonic())
             runtime.communication_unavailable()
+            runtime.last_meter_monotonic = None
+            client.link_up = False
             messages = runtime.shutdown()
             self.assertEqual(client.raw, 90)
-            self.assertIn("deferred", messages[0])
+            # The hub looks for these words to report the limit as not restored.
+            self.assertIn("baseline restoration failed", messages[0])
             self.assertFalse(ControllerJournal(path).load()["clean_shutdown"])
 
     def test_accepted_write_lost_response_is_recovered_after_crash(self):
@@ -886,6 +1112,107 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
             )
             observer.close()
 
+    @staticmethod
+    def read_only(path: Path) -> sqlite3.Connection:
+        """As the Wattlark hub opens it to serve the control history."""
+        return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.1)
+
+    def record_minutes(self, store: VoltageHistoryStore, *minutes: int) -> None:
+        decision = DynamicVoltageController(DynamicVoltageConfiguration()).decision
+        for minute in minutes:
+            store.record_sample(minute * 60, 220, -2, 10_000, decision)
+
+    def test_history_writes_do_not_wait_for_the_disk_or_a_reader(self):
+        """Each commit took four syncs on the control loop's thread."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "history.sqlite3"
+            store = VoltageHistoryStore(path)
+            query = store.connection.execute
+            self.assertEqual(query("PRAGMA journal_mode").fetchone(), ("wal",))
+            self.assertEqual(query("PRAGMA synchronous").fetchone(), (1,))  # NORMAL
+            self.assertEqual(query("PRAGMA busy_timeout").fetchone(), (1000,))
+            self.record_minutes(store, 1, 2)
+            count = "SELECT count(*) FROM voltage_minutes"
+            reader = self.read_only(path)
+            reader.execute("BEGIN")
+            self.assertEqual(reader.execute(count).fetchone(), (2,))
+            started = time.monotonic()
+            self.record_minutes(store, 3, 4)
+            self.assertLess(time.monotonic() - started, 0.5)
+            reader.close()
+            for name in ("history.sqlite3", "history.sqlite3-wal", "history.sqlite3-shm"):
+                self.assertEqual(oct(path.with_name(name).stat().st_mode)[-3:], "600", name)
+            other = self.read_only(path)
+            self.assertEqual(other.execute(count).fetchone(), (4,))
+            other.close()
+            store.close()
+            after = self.read_only(path)
+            self.assertEqual(after.execute(count).fetchone(), (4,))
+            after.close()
+
+    def test_an_older_history_is_carried_over_even_while_it_is_being_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "history.sqlite3"
+            store = VoltageHistoryStore(path)
+            self.record_minutes(store, 1, 2)
+            store.close()
+            old = sqlite3.connect(path)
+            self.assertEqual(old.execute("PRAGMA journal_mode=DELETE").fetchone(), ("delete",))
+            old.close()
+
+            reader = self.read_only(path)
+            reader.execute("BEGIN")
+            reader.execute("SELECT count(*) FROM voltage_minutes").fetchone()
+            started = time.monotonic()
+            store = VoltageHistoryStore(path)
+            self.assertLess(time.monotonic() - started, 0.5)
+            # Without the new mode, the old one keeps its own guarantees.
+            self.assertEqual(
+                store.connection.execute("PRAGMA synchronous").fetchone(), (2,)
+            )  # FULL
+            reader.close()
+            self.record_minutes(store, 3)
+            store.close()
+
+            store = VoltageHistoryStore(path)
+            query = store.connection.execute
+            self.assertEqual(query("PRAGMA journal_mode").fetchone(), ("wal",))
+            self.assertEqual(query("SELECT count(*) FROM voltage_minutes").fetchone(), (3,))
+            store.close()
+
+    def test_the_daily_summary_starts_at_midnight_on_clock_change_days(self):
+        """The offset at the time of asking was used for midnight as well."""
+        previous = os.environ.get("TZ")
+
+        def restore() -> None:
+            os.environ.pop("TZ", None)
+            if previous is not None:
+                os.environ["TZ"] = previous
+            time.tzset()
+
+        self.addCleanup(restore)
+        os.environ["TZ"] = "Europe/London"
+        time.tzset()
+        decision = DynamicVoltageController(DynamicVoltageConfiguration()).decision
+        for name, day in (
+            ("clocks go back", datetime(2026, 10, 25)),
+            ("clocks go forward", datetime(2027, 3, 28)),
+            ("ordinary", datetime(2026, 6, 10)),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                store = VoltageHistoryStore(Path(directory) / "history.sqlite3")
+                for when, voltage in (
+                    (day - timedelta(minutes=1), 199.0),
+                    (day, 201.0),
+                    (day + timedelta(minutes=30), 251.0),
+                    (day + timedelta(hours=12), 240.0),
+                ):
+                    store.record_sample(when.timestamp(), voltage, -1, 10_000, decision)
+                summary = store.daily_summary((day + timedelta(hours=13)).astimezone())
+                store.close()
+                self.assertEqual(summary["lowest_voltage_v"], 201.0)
+                self.assertEqual(summary["highest_voltage_v"], 251.0)
+
     def test_import_actuator_scales_deduplicates_rate_limits_and_restores(self):
         client = FakeClient()
         actuator = ImportLimitActuator(client, 1_000, 14_000, 5)  # type: ignore[arg-type]
@@ -911,7 +1238,7 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
         self.assertEqual(actuator.commanded_w, 16_000)
         self.assertEqual(client.writes, [])
 
-    def test_runtime_adopts_manual_limit_and_continues_optimising(self):
+    def test_runtime_adopts_manual_limit_and_never_raises_it(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "journal.json"
             client = FakeClient()
@@ -942,13 +1269,17 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
             self.assertEqual(journal["baseline_import_raw"], 160)  # type: ignore[index]
             self.assertEqual(journal["last_commanded_import_raw"], 160)  # type: ignore[index]
 
-            continued = runtime.update(reading(-14, "Charging"), 12, sampled_at)
-            self.assertEqual(continued.action, ControlAction.INCREASING)
-            self.assertEqual(client.raw, 162)
-            self.assertEqual(client.writes, [102, 162])
+            # This used to be taken on to 16.2 kW, above the household's choice.
+            continued = runtime.update(reading(-15.9, "Charging"), 12, sampled_at)
+            self.assertEqual(continued.action, ControlAction.HOLDING)
+            low = replace(reading(-15.9, "Charging"), meter_voltage_v=215.5)
+            runtime.update(low, 18, sampled_at)
+            reduced = runtime.update(low, 24, sampled_at)
+            self.assertEqual(reduced.action, ControlAction.REDUCING)
+            self.assertEqual(client.writes, [102, 150])
             runtime.shutdown()
             self.assertEqual(client.raw, 160)
-            self.assertEqual(client.writes, [102, 162, 160])
+            self.assertEqual(client.writes, [102, 150, 160])
 
     def test_stream_sends_configuration_once_and_events_only_when_changed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1084,13 +1415,10 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
             decision = controller.decision
             store.record_sample(60, 220, -2, 10_000, decision)
             store.record_sample(62, 218, -3, 9_500, decision)
-            event = store.record_event(
-                __import__("datetime").datetime.now().astimezone(),
-                decision,
-                -3,
-                9_500,
-                10_000,
+            event = control_event(
+                __import__("datetime").datetime.now().astimezone(), decision, -3, 9_500, 10_000
             )
+            store.record_event(event)
             store.close()
             database = sqlite3.connect(path)
             row = database.execute(
@@ -1118,6 +1446,33 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
             self.assertEqual(recovered["last_commanded_import_raw"], 160)  # type: ignore[index]
             journal.mark_clean(value, "stopped")
             self.assertTrue(journal.load()["clean_shutdown"])  # type: ignore[index]
+
+    def test_the_journal_gives_up_its_spare_blocks_on_a_full_disk(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal = ControllerJournal(Path(directory) / "journal.json")
+            value = journal.start("session", 140, 50, 100, 50, "start")
+            self.assertEqual(journal.spare_path.stat().st_size, journal.SPARE_BYTES)
+            write = journal._write
+
+            def full_until_the_spare_goes(record: dict[str, Any]) -> None:
+                if journal.spare_path.exists():
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                write(record)
+
+            with patch.object(journal, "_write", full_until_the_spare_goes):
+                journal.prepare_command(value, "import", 80)
+            self.assertEqual(journal.load()["pending_import_raw"], 80)  # type: ignore[index]
+            self.assertTrue(journal.spare_path.exists(), "nothing is left for the next one")
+
+    def test_a_record_that_cannot_be_written_leaves_no_pending_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal = ControllerJournal(Path(directory) / "journal.json")
+            value = journal.start("session", 140, 50, 100, 50, "start")
+            with patch.object(journal, "_write", side_effect=OSError(errno.EIO, "bad disk")):
+                with self.assertRaisesRegex(JournalError, "bad disk"):
+                    journal.prepare_command(value, "import", 80)
+            self.assertNotIn("pending_import_raw", value)
+            self.assertNotIsInstance(JournalError(""), OSError)
 
     def test_unclean_idle_restart_restores_owned_import_limit(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1182,7 +1537,7 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
             self.assertIn("lifted", runtime.recovery_note or "")
             runtime.shutdown()
 
-    def test_a_reading_taken_at_shutdown_makes_telemetry_fresh(self):
+    def test_shutdown_asks_for_a_voltage_when_the_last_one_has_expired(self):
         with tempfile.TemporaryDirectory() as directory:
             client = FakeClient()
             client.raw = 140
@@ -1195,16 +1550,76 @@ class ActuatorAndPersistenceTests(unittest.TestCase):
                 30,
             )
             runtime.update(reading(-2, "Charging"), time.monotonic(), time.time())
-            self.assertTrue(runtime.telemetry_fresh())
+            runtime.import_actuator.command(9_000, time.monotonic())
             # A poll cycle on a slow logger outlasts the 4 s freshness window.
             assert runtime.last_meter_monotonic is not None
             runtime.last_meter_monotonic -= 10
-            self.assertFalse(runtime.telemetry_fresh())
-            runtime.note_meter_reading(
-                replace(reading(-2, "Charging"), meter_sample_monotonic=time.monotonic())
+            messages = runtime.shutdown()
+            self.assertEqual(client.meter_reads, 1)
+            self.assertEqual(client.writes, [90, 140])
+            self.assertEqual(messages, ["import: captured baseline restored"])
+
+    def charging_car(self, directory: str, limit_raw: int, **changes: Any):
+        """A runtime with a car drawing 32 A; (inverter, currents asked for, step)."""
+        client = FakeClient()
+        client.raw = limit_raw
+        asked: list[int] = []
+        state = HypervoltState(
+            charging=True, max_current_ma=32_000, true_milli_amps=32_000, connected=True
+        )
+
+        def set_max_current_ma(milliamps: int) -> None:
+            asked.append(milliamps)
+            state.max_current_ma = state.true_milli_amps = milliamps
+
+        car = SimpleNamespace(state=state, set_max_current_ma=set_max_current_ma)
+        runtime = VoltageControlRuntime(
+            client,  # type: ignore[arg-type]
+            DynamicVoltageConfiguration(enabled=True, hypervolt_enabled=True, **changes),
+            5,
+            Path(directory) / "journal.json",
+            None,
+            30,
+            HypervoltCurrentActuator(car, 6, 32, 5),  # type: ignore[arg-type]
+        )
+        self.addCleanup(runtime.shutdown)
+
+        def step(now: float, voltage: float, grid_kw: float, battery: str = "Idle"):
+            state.updated_monotonic = time.monotonic()
+            return runtime.update(
+                replace(reading(grid_kw, battery), meter_voltage_v=voltage), now, time.time()
             )
-            self.assertTrue(runtime.telemetry_fresh())
-            runtime.shutdown()
+
+        return client, asked, step
+
+    def test_an_emergency_still_cuts_the_car_with_the_ceiling_at_its_floor(self):
+        """The ceiling has nothing left to give, the car draws 7 kW, and it
+        used to keep every amp because the ceiling did not change."""
+        with tempfile.TemporaryDirectory() as directory:
+            client, asked, step = self.charging_car(directory, 10)
+            step(0, 214, -7.5)
+            self.assertEqual(client.writes, [])
+            self.assertEqual(len(asked), 1)
+            # 2 kW at 214 V is 9.3 A.
+            self.assertAlmostEqual(asked[0], 32_000 - 9_346, delta=10)
+            # The charger takes seconds to follow, so half-second polls must not
+            # each take another 9 A.
+            for now in (0.5, 1, 2, 4.5):
+                step(now, 214, -7.5)
+            self.assertEqual(len(asked), 1)
+            step(5.5, 214, -5.5)
+            self.assertEqual(len(asked), 2)
+            # It climbs back only once the voltage is clear of the target.
+            step(12, 216, -3.5)
+            self.assertEqual(len(asked), 2)
+
+    def test_a_deep_ceiling_cut_costs_the_car_only_the_emergency_step(self):
+        """14 kW down to 5.5 kW is 8.5 kW off the ceiling, 2 kW off the import."""
+        with tempfile.TemporaryDirectory() as directory:
+            client, asked, step = self.charging_car(directory, 140)
+            step(0, 214, -7.5)
+            self.assertEqual(client.writes, [55])
+            self.assertAlmostEqual(asked[0], 32_000 - 9_346, delta=10)
 
     def test_ev_priority_changes_on_the_running_poller(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -69,9 +69,35 @@ existing decision, not a fork of it.
 
 ## Reading from the charger
 
-`HypervoltClient.poll()` drains both sockets without blocking and updates
+`HypervoltClient.poll()` drains the sync socket without blocking and updates
 `HypervoltClient.state`, a `HypervoltState` with `charging`,
-`true_milli_amps`, `watt_hours` and the monotonic time of the last update.
+`true_milli_amps`, `watt_hours`, the monotonic time of the last update and,
+separately, of the last frame of any kind. The two differ while the car is
+idle: updates may stop, but the link still answers pings. The stream carries
+them as `telemetry_age_s` and `last_frame_age_s`.
+
+A message that has only partly arrived stays in the buffer for the next call. One
+call reads at most 200 frames, pings and pongs included, so a flood of them cannot
+hold up the control loop.
+
+Connecting is the part that waits: up to three round trips, each with the ten
+second `--hypervolt-timeout`. `HypervoltLink` in `solis_poll.py` runs it on a
+thread, one attempt at a time, so that a cloud that accepts connections but does
+not answer cannot delay a reading or a limit write. The thread touches only the
+credentials and the access token (`open_connection()`); the finished connection
+is handed to the control loop (`use_connection()`), which does everything else.
+Stopping does not wait for an attempt: it closes its own connection when it ends.
+
+A connection that has worked and then drops is replaced at once. Failed attempts,
+and connections that end before the charger has sent a reading, back off from 1 s to
+60 s. An answer to the login is not a reading: the cloud may send one and close. In
+the second case the access token is fetched again too, as it may be what
+was refused. So is a login answered with `{"result": {"authenticated": false}}` or
+with an `error`, which leaves the socket open and answering pings: the charger showed as connected,
+with no readings and no error. The first reply is the one the Home Assistant integration
+documents; nobody has seen either from a real charger. No other message ends a
+connection, an error about anything but the login included. Any reply the client cannot use, such as one cut short or without
+the expected fields, is a `HypervoltError` and so only another failed attempt.
 
 `HypervoltState.is_charging(now, stale_age_s)` is deliberately fail-closed:
 if the last update is older than `stale_age_s` (`--ev-stale-age`, default
@@ -142,6 +168,15 @@ While the battery is idle or discharging there is nothing to protect, so:
 - an emergency still cuts the car first, because it is then the one load whose
   current moves the voltage;
 - a restore goes back to the car first.
+
+In an emergency the car's share is worked out from the 2 kW the emergency calls
+for (`--emergency-reduction-w`), not from the change to the ceiling. The two
+differ when the ceiling comes down from well above the import, and when it is
+already at its 1 kW floor and cannot come down at all: the car then used to keep
+its full current through an emergency only it could answer. The charger takes a
+few seconds to follow, so the car is cut at most once per `--control-settle-time`
+while the ceiling is still cut on every sample. An ordinary reduction with the
+ceiling at its floor leaves the car alone.
 
 Trimming unused Solis import allowance down to measured demand
 (`ControlDecision.allowance_trim`) is bookkeeping for the Solis register, not a
@@ -238,9 +273,13 @@ Only a refresh token is ever persisted, at 0600 permissions, never the
 account password. `hypervolt_login.py` (installed as the `hypervolt-login`
 command) is the one place the password is used: it performs the password
 grant once, discovers the charger ID, and writes the resulting
-`HypervoltCredentials` to the credentials file. `HypervoltClient` rotates and
-re-saves the refresh token on every run after that; the password itself is
-never stored or logged anywhere.
+`HypervoltCredentials` to the credentials file. `HypervoltClient` rotates the
+refresh token on every run after that, and calls `on_credentials_changed` to save
+the new one as soon as it arrives, before anything else can fail: whether
+Hypervolt accepts an old one again is not known. A save that fails is a warning,
+since the connection works without it, and is tried again at the next attempt;
+until it succeeds a restart may need a new sign-in. The password itself is never
+stored or logged anywhere.
 
 When run from a terminal with `--email` omitted, it prompts interactively
 (`getpass`, never a CLI argument, so the password never lands in shell
@@ -258,13 +297,14 @@ subprocess is launched.
 
 `fake_hypervolt.py` serves the token endpoint, the discovery endpoint and
 both WebSockets on one local port, with a `set_charging()` test driver method
-and a `refuse_tokens` flag for auth-failure scenarios. `HypervoltClient`
+and `refuse_tokens` and `refuse_login` flags for auth-failure scenarios. `HypervoltClient`
 accepts host/port/TLS overrides specifically so tests can redirect it there
 instead of `kc.prod.hypervolt.co.uk` / `api.hypervolt.co.uk`; `solis_poll.py`
 exposes the same overrides as hidden CLI flags for the end-to-end tests.
 
 `test_hypervolt_client.py` covers the client and credentials handling in
-isolation. `test_voltage_control.py`'s `AllocateImportStepTests` and
+isolation, bad replies included. `test_simulated_plant.py` covers control with a
+car plugged in while the cloud hangs, refuses or closes, and the backoff. `test_voltage_control.py`'s `AllocateImportStepTests` and
 `EvActivationAndBoundsTests` cover the arbitration function and the tightened
 bounds as pure logic, with no network involved. `test_end_to_end.py`'s
 `HypervoltPriorityTests` runs the real CLI as a subprocess against both a
@@ -292,7 +332,10 @@ reading the credentials file's `charger_id` to show whether an account is
 already signed in). `HypervoltLoginRunner` drives `hypervolt-login` as a
 one-shot subprocess exactly as described in "Credentials" above, and reports
 success or failure by parsing that process's stdout/stderr rather than
-duplicating any auth logic in Swift. `ExecutableLocator` is shared with
+duplicating any auth logic in Swift. Every failure ends with a line that starts
+with `error: `, which is what the form shows: a refused password, a service that
+cannot be reached or a folder that cannot be written. The service's own reply is
+never quoted. `ExecutableLocator` is shared with
 `MonitorStore`'s own `solis-poll` lookup, since Homebrew installs both
 commands into the same `bin` directory.
 

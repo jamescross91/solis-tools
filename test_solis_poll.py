@@ -4,8 +4,12 @@ import sys
 import tempfile
 import time
 import unittest
+from collections import deque
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from pymodbus.exceptions import ModbusException
 
@@ -16,6 +20,9 @@ from solis_poll import (
     AttentionChannel,
     ConnectionHealth,
     DeviceInfo,
+    HistoryGraphs,
+    ModbusResponseError,
+    Palette,
     Reading,
     Recorder,
     RecordingError,
@@ -24,6 +31,7 @@ from solis_poll import (
     decode_inverter_faults,
     decode_inverter_status,
     reading_from_record,
+    render,
     sparkline,
     stream_payload,
 )
@@ -49,6 +57,7 @@ class FakeModbusClient:
         self.missing = set(missing)
         self.glitch_wide_reads = glitch_wide_reads
         self.refuse_wide_reads = refuse_wide_reads
+        self.refuse_addresses: list[int] = []  # each refused once, in order
         self.calls = []
 
     def read_input_registers(self, *, address, count, device_id):
@@ -56,6 +65,9 @@ class FakeModbusClient:
         addresses = range(address, address + count)
         if self.missing.intersection(addresses):
             return FakeResponse([], exception_code=2)
+        if self.refuse_addresses and self.refuse_addresses[0] in addresses:
+            del self.refuse_addresses[0]
+            return FakeResponse([], exception_code=0x0B)
         if self.max_count is not None and count > self.max_count:
             return FakeResponse([], exception_code=3)
         if count > 16 and self.glitch_wide_reads > 0:
@@ -191,6 +203,83 @@ class DecoderTests(unittest.TestCase):
         stream.close()
 
 
+class DashboardTests(unittest.TestCase):
+    def reading(self, voltage: float) -> Reading:
+        return Reading(
+            voltage, 30.0, 3, "Generating", 50, 1.0, 1.0, "Charging", -1.0, "Importing", pv_kw=2.0
+        )
+
+    def frame(
+        self,
+        history: deque[tuple[float, Reading]],
+        graphs: HistoryGraphs | None,
+        columns: int = 100,
+        pv: bool = True,
+    ) -> tuple[str, int]:
+        """The history rows as drawn, and how many graphs were worked out."""
+        args = SimpleNamespace(
+            host="h",
+            port=502,
+            slave=1,
+            pv=pv,
+            inverter_max_kw=10,
+            grid_max_kw=10,
+            interval=0.5,
+            slow_interval=10,
+            csv=None,
+            jsonl=None,
+        )
+        with (
+            patch(
+                "solis_poll.shutil.get_terminal_size", return_value=SimpleNamespace(columns=columns)
+            ),
+            patch("solis_poll.sparkline", side_effect=sparkline) as drawn,
+        ):
+            text = render(
+                history[-1][1],
+                DeviceInfo(20, 101, 202, 301, 2001, True),
+                ConnectionHealth(),
+                args,
+                Palette(True),
+                None,
+                history,
+                time.time(),
+                graphs,
+            )
+        rows = text.split("HISTORY")[1].splitlines()[1:]
+        return "\n".join(rows[: 6 if pv else 5]), drawn.call_count
+
+    def test_a_long_history_is_not_read_again_for_every_frame(self):
+        history = deque((float(n), self.reading(230 + n % 7)) for n in range(5000))
+        graphs = HistoryGraphs()
+        first, drawn = self.frame(history, graphs)
+        self.assertEqual(drawn, 6)
+        self.assertEqual(first, self.frame(history, None)[0])
+        history.append((5000.0, self.reading(400)))
+        self.assertEqual(self.frame(history, graphs), (first, 0))
+        # Every reading shows in the end.
+        graphs.drawn_at -= graphs.refresh_s
+        later, drawn = self.frame(history, graphs)
+        self.assertEqual(drawn, 6)
+        self.assertIn("400.0 V", later)
+
+    def test_a_resized_terminal_is_redrawn_at_once(self):
+        history = deque((float(n), self.reading(230)) for n in range(5000))
+        graphs = HistoryGraphs()
+        self.frame(history, graphs)
+        for columns, pv in ((60, True), (60, False)):
+            text, drawn = self.frame(history, graphs, columns, pv)
+            self.assertGreater(drawn, 0)
+            self.assertEqual(text, self.frame(history, None, columns, pv)[0])
+
+    def test_a_short_history_shows_every_sample(self):
+        history = deque([(0.0, self.reading(230))])
+        graphs = HistoryGraphs()
+        for voltage in (231, 239, 251):
+            history.append((1.0, self.reading(voltage)))
+            self.assertIn(f"{voltage:.1f} V", self.frame(history, graphs)[0])
+
+
 class ModbusPollingTests(unittest.TestCase):
     def setUp(self):
         self.bank = {
@@ -253,6 +342,85 @@ class ModbusPollingTests(unittest.TestCase):
             [(address, count) for address, count, _ in client.client.calls],
             [(33035, 86), (33057, 94), (33251, 1), (33251, 14), (33057, 94), (33251, 14)],
         )
+
+    def wire(self, client) -> list[tuple[int, int]]:
+        """The (raw address, count) of every read since the last call."""
+        calls = [(address, count) for address, count, _ in client.client.calls]
+        del client.client.calls[:]
+        return calls
+
+    def test_slow_metrics_ride_in_the_fast_block(self):
+        """The slow poll used to re-read registers the fast block already held,
+        a round trip of seconds on a real logger, just before the voltage."""
+        client = fake_solis(self.bank)
+        reading, slow = client.poll(None, pv_enabled=False)
+        self.assertEqual(self.wire(client), [(33073, 78), (33263, 2)])
+        self.assertEqual(slow, client.poll_slow(pv_enabled=False))
+        separate = client.poll_fast(slow, pv_enabled=False)
+        stamp = reading.meter_sample_monotonic
+        self.assertEqual(reading, replace(separate, meter_sample_monotonic=stamp))
+
+        self.bank[33093] = 611
+        self.wire(client)
+        reading, kept = client.poll(slow, pv_enabled=False, slow_due=False)
+        self.assertEqual(kept, slow)
+        reading, _ = client.poll(slow, pv_enabled=False, slow_due=True)
+        self.assertEqual(reading.inverter_temperature_c, 61.1)
+        self.assertEqual(self.wire(client), [(33073, 78), (33263, 2)] * 2)
+
+    def test_pv_energy_today_is_the_only_slow_register_read_alone(self):
+        client = fake_solis(self.bank)
+        reading, slow = client.poll(None, pv_enabled=True)
+        self.assert_full_reading(reading)
+        self.assertEqual(self.wire(client), [(33035, 1), (33057, 94), (33263, 2)])
+
+        self.bank[33035] = 126
+        reading, slow = client.poll(slow, pv_enabled=True, pv_today_due=False)
+        self.assertEqual(reading.pv_today_kwh, 12.5)
+        self.assertEqual(self.wire(client), [(33057, 94), (33263, 2)])
+        reading, slow = client.poll(slow, pv_enabled=True)
+        self.assertEqual(reading.pv_today_kwh, 12.6)
+
+    def test_one_refusal_of_pv_energy_today_does_not_cost_the_session(self):
+        """The caller reconnects on any ConnectionError, which a refusal is."""
+        client = fake_solis(self.bank)
+        _, slow = client.poll(None, pv_enabled=True)
+        self.wire(client)
+        client.client.refuse_addresses = [33035]
+        reading, slow = client.poll(slow, pv_enabled=True)
+        self.assert_full_reading(reading)
+        self.assertEqual(self.wire(client), [(33035, 1), (33035, 1), (33057, 94), (33263, 2)])
+
+        # Refused again at once, it is a fault and reported as one.
+        client.client.refuse_addresses = [33035, 33035]
+        with self.assertRaises(ModbusResponseError):
+            client.poll(slow, pv_enabled=True)
+
+    def test_a_refused_fast_block_falls_back_to_the_separate_slow_poll(self):
+        client = fake_solis(self.bank, max_count=20)
+        slow = None
+        for _ in range(SolisClient.BLOCK_FAILURES_BEFORE_NARROW):
+            reading, slow = client.poll(slow, pv_enabled=True)
+            self.assert_full_reading(reading)
+
+        self.wire(client)
+        reading, slow = client.poll(slow, pv_enabled=True, slow_due=False)
+        self.assert_full_reading(reading)
+        # Not due, so the slow registers do not hold up the voltage reading.
+        self.assertEqual(self.wire(client), [(33057, 2), (33073, 1), (33135, 16), (33263, 2)])
+        reading, slow = client.poll(slow, pv_enabled=True)
+        self.assert_full_reading(reading)
+        self.assertEqual(
+            self.wire(client),
+            [(33035, 1), (33093, 3), (33116, 5), (33057, 2), (33073, 1), (33135, 16), (33263, 2)],
+        )
+
+    def test_a_fast_block_that_gets_no_answer_is_not_followed_by_more_reads(self):
+        client = fake_solis(self.bank, glitch_wide_reads=1)
+        with self.assertRaises(ModbusException):
+            client.poll(None, pv_enabled=False)
+        self.assertEqual(self.wire(client), [(33073, 78)])
+        self.assertEqual(client.narrow_spans, set())
 
     def test_pv_registers_are_not_read_by_default(self):
         client = fake_solis(self.bank)

@@ -30,7 +30,7 @@ import ssl
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -54,6 +54,24 @@ _API_KEY_PATTERN = re.compile(r"^sk_live_[A-Za-z0-9]{8,128}$")
 _ACCOUNT_PATTERN = re.compile(r"^A-[0-9A-Z]{4,16}$")
 _DEVICE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
+# The codes the Home Assistant integration treats as a refused key. Octopus
+# publishes no list, so a code that is missing here is reported, not guessed at.
+_AUTHENTICATION_CODES = frozenset(
+    {"KT-CT-1111", "KT-CT-1134", "KT-CT-1135", "KT-CT-1139", "KT-CT-1143", "OE-0103"}
+)
+_TOKEN_EXPIRED_CODE = "KT-CT-1124"
+_TOKEN_CODES = _AUTHENTICATION_CODES | {_TOKEN_EXPIRED_CODE}
+_RATE_LIMIT_CODE = "KT-CT-1199"
+
+# States in which a device cannot have a plan. That integration also leaves out
+# the test charge states, but the car draws current in those, and a state added
+# or renamed by Octopus must not lose a working car: all others are read.
+_NEVER_PLANNED_STATES = frozenset({"RETIRED", "AUTHENTICATION_PENDING", "AUTHENTICATION_FAILED"})
+
+# The longest wait between refreshes that Octopus keeps rate-limiting. Charges
+# are planned hours ahead, and a plan the hub hands over is good for as long.
+RATE_LIMIT_MAX_DELAY_S = 15 * 60.0
+
 
 class OctopusError(ConnectionError):
     """Base class for anything that stops this client reading the schedule."""
@@ -65,6 +83,14 @@ class OctopusAuthError(OctopusError):
 
 class OctopusProtocolError(OctopusError):
     """Octopus answered with something this client cannot interpret."""
+
+
+class OctopusQueryError(OctopusError):
+    """Octopus answered one query with an error."""
+
+
+class OctopusRateLimitError(OctopusError):
+    """Octopus asked for fewer requests."""
 
 
 def _check(value: str, pattern: re.Pattern[str], what: str) -> str:
@@ -112,11 +138,11 @@ class OctopusCredentials:
             raise OctopusAuthError(
                 f"no Octopus credentials at {path}; run octopus-login first"
             ) from None
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise OctopusAuthError(f"Octopus credentials file is unreadable: {exc}") from exc
         try:
             value = json.loads(raw)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             raise OctopusAuthError(f"Octopus credentials file at {path} is corrupt: {exc}") from exc
         if not isinstance(value, dict) or not value.get("api_key"):
             raise OctopusAuthError(f"Octopus credentials file at {path} has no api_key")
@@ -145,9 +171,15 @@ class OctopusCredentials:
         )
         temporary = path.with_suffix(path.suffix + ".tmp")
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as destination:
-            destination.write(payload)
-        os.replace(temporary, path)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as destination:
+                destination.write(payload)
+            os.replace(temporary, path)
+        except OSError:
+            # A copy of the key under a name nobody will look for.
+            with suppress(OSError):
+                temporary.unlink()
+            raise
 
 
 def _parse_time(value: object) -> datetime:
@@ -163,6 +195,10 @@ def _parse_time(value: object) -> datetime:
         # A naive time could be read as UTC or as local time; an hour's error
         # around a clock change would put the tightened band in the wrong slot.
         raise OctopusProtocolError(f"dispatch time {value!r} has no UTC offset")
+    if not 2000 < parsed.year < 9999:
+        # A stand-in for "no time". Changing its time zone or taking the lead time
+        # from it can overflow, the second on the control loop.
+        raise OctopusProtocolError(f"dispatch time {value!r} is out of range")
     return parsed.astimezone(timezone.utc)
 
 
@@ -202,6 +238,18 @@ def merge_windows(windows: list[ChargeWindow]) -> tuple[ChargeWindow, ...]:
         else:
             merged.append(window)
     return tuple(merged)
+
+
+@dataclass(frozen=True)
+class OctopusPlan:
+    """One read of the plan. `error` says what is missing from it, if anything:
+    the windows are still the best known. `fetched_at` is None for a plan read
+    from Octopus just now."""
+
+    windows: tuple[ChargeWindow, ...] = ()
+    fetched_at: datetime | None = None
+    error: str | None = None
+    rate_limited: bool = False
 
 
 @dataclass(frozen=True)
@@ -317,6 +365,13 @@ class OctopusClient:
             self._ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
         self._connection: http.client.HTTPConnection | None = None
         self._session_depth = 0
+        # Whether, in the session under way, the token was issued, has been
+        # answered, and has been refused something.
+        self._token_new = False
+        self._token_answered = False
+        self._token_doubted = False
+        # Each device's plan as last read, for when it cannot be.
+        self._device_windows: dict[str, list[ChargeWindow]] = {}
 
     @contextmanager
     def _session(self) -> Iterator[None]:
@@ -324,15 +379,24 @@ class OctopusClient:
         operation, typically a token renewal and the query, so an hourly token
         renewal costs no second TLS handshake. It is closed afterwards rather
         than kept for the next refresh minutes later, when the server will
-        have dropped it and the first request would fail."""
+        have dropped it and the first request would fail.
+
+        A token that had nothing but errors is dropped at the end too. The
+        reason may be one this client does not know to mean the token, and the
+        next operation is the time to find out, not the same one."""
+        if self._session_depth == 0:
+            self._token_new = self._token_answered = self._token_doubted = False
         self._session_depth += 1
         try:
             yield
         finally:
             self._session_depth -= 1
-            if self._session_depth == 0 and self._connection is not None:
-                self._connection.close()
-                self._connection = None
+            if self._session_depth == 0:
+                if self._token_doubted and not self._token_answered:
+                    self._token = None
+                if self._connection is not None:
+                    self._connection.close()
+                    self._connection = None
 
     def _open(self) -> http.client.HTTPConnection:
         if self._connection is None:
@@ -369,68 +433,89 @@ class OctopusClient:
             connection.close()
             self._connection = None
         if response.status in (401, 403):
+            self._token_doubted = True
             raise OctopusAuthError(f"Octopus refused the request (HTTP {response.status})")
+        if response.status == 429:
+            raise OctopusRateLimitError("Octopus API answered HTTP 429: too many requests")
         if response.status != 200:
             raise OctopusError(f"Octopus API answered HTTP {response.status}")
         try:
             value = json.loads(body)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             raise OctopusProtocolError(f"Octopus API sent invalid JSON: {exc}") from exc
         if not isinstance(value, dict):
             raise OctopusProtocolError("Octopus API response is not a JSON object")
         return value
 
     @staticmethod
-    def _errors(value: dict[str, Any]) -> str | None:
+    def _errors(value: dict[str, Any]) -> tuple[str | None, set[str]]:
+        """What the reply's errors say, and their codes."""
         errors = value.get("errors")
         if not errors:
-            return None
-        messages = []
+            return None, set()
+        messages, codes = [], set()
         for error in errors if isinstance(errors, list) else [errors]:
             if isinstance(error, dict):
-                code = (error.get("extensions") or {}).get("errorCode")
+                extensions = error.get("extensions")
+                code = extensions.get("errorCode") if isinstance(extensions, dict) else None
                 message = str(error.get("message", "unknown error"))
                 messages.append(f"{code}: {message}" if code else message)
+                codes.add(str(code))
             else:
                 messages.append(str(error))
-        return "; ".join(messages)
+        return "; ".join(messages), codes
 
     def _obtain_token(self) -> str:
+        self._token = None
         query = (
             "mutation { obtainKrakenToken(input: { APIKey: "
             f"{json.dumps(self.credentials.api_key)} }}) {{ token }} }}"
         )
         value = self._post(query, None)
-        errors = self._errors(value)
+        errors, codes = self._errors(value)
+        if _RATE_LIMIT_CODE in codes:
+            raise OctopusRateLimitError(f"Octopus is limiting requests: {errors}")
+        if codes & _AUTHENTICATION_CODES:
+            raise OctopusAuthError(f"Octopus refused the API key: {errors}")
         token = ((value.get("data") or {}).get("obtainKrakenToken") or {}).get("token")
         if errors or not isinstance(token, str) or not token:
-            raise OctopusAuthError(f"Octopus refused the API key: {errors or 'no token issued'}")
-        self._token = token
+            raise OctopusError(f"Octopus issued no token: {errors or 'and gave no reason'}")
+        self._token, self._token_new = token, True
         self._token_renew_at = (
             time.monotonic() + _jwt_lifetime_s(token, time.time()) - _TOKEN_RENEWAL_MARGIN_S
         )
         return token
 
     def _query(self, query: str) -> dict[str, Any]:
-        """Run an authenticated query, renewing the token once if Octopus
-        rejects it, since a token can be revoked before its stated expiry."""
-        for attempt in range(2):
-            token = (
-                self._token
-                if self._token and time.monotonic() < self._token_renew_at
-                else self._obtain_token()
-            )
-            value = self._post(query, token)
-            errors = self._errors(value)
-            if not errors:
-                data = value.get("data")
-                if not isinstance(data, dict):
-                    raise OctopusProtocolError("Octopus API response has no data")
-                return data
-            self._token = None
-            if attempt == 1:
-                raise OctopusError(f"Octopus API query failed: {errors}")
-        raise AssertionError("unreachable")
+        """Run an authenticated query, renewing the token once if Octopus says
+        the token is what is wrong: it can be revoked before its stated expiry.
+
+        Any other error keeps it. Octopus limits token requests per account, so
+        answering "Too many requests" with a new token made matters worse.
+        """
+        # A new token is used whatever its expiry says. With this machine's clock
+        # wrong, every one looked expired, and each query asked for another.
+        current = self._token_new or time.monotonic() < self._token_renew_at
+        kept = self._token if current else None
+        value = self._post(query, kept or self._obtain_token())
+        errors, codes = self._errors(value)
+        # A token issued a moment ago is not what is wrong, nor one that has just
+        # been answered, unless it has expired since: "Unauthorized" for a single
+        # device would otherwise cost a token at every refresh.
+        suspect = {_TOKEN_EXPIRED_CODE} if self._token_answered else _TOKEN_CODES
+        if codes & suspect and not self._token_new:
+            value = self._post(query, self._obtain_token())
+            errors, codes = self._errors(value)
+        if _RATE_LIMIT_CODE in codes:
+            raise OctopusRateLimitError(f"Octopus is limiting requests: {errors}")
+        if errors:
+            self._token_doubted = True
+            raise OctopusQueryError(f"Octopus API query failed: {errors}")
+        data = value.get("data")
+        if not isinstance(data, dict):
+            raise OctopusProtocolError("Octopus API response has no data")
+        self._token_answered = True
+        return data
 
     def discover_account_number(self) -> str:
         with self._session():
@@ -465,13 +550,18 @@ class OctopusClient:
         account = self.credentials.account_number or self._discover_account_number()
         data = self._query(
             f"query {{ devices(accountNumber: {json.dumps(account)}) "
-            "{ id provider deviceType __typename } }"
+            "{ id status { currentState } } }"
         )
-        return [
-            _check(device["id"], _DEVICE_PATTERN, "device ID")
-            for device in data.get("devices") or []
-            if isinstance(device, dict) and isinstance(device.get("id"), str)
-        ]
+        devices = []
+        for device in data.get("devices") or []:
+            if not isinstance(device, dict) or not isinstance(device.get("id"), str):
+                continue
+            status = device.get("status")
+            state = status.get("currentState") if isinstance(status, dict) else None
+            # An ID that cannot go into a query is one device lost, not all.
+            if state not in _NEVER_PLANNED_STATES and _DEVICE_PATTERN.match(device["id"]):
+                devices.append(device["id"])
+        return devices
 
     def _update_devices(self, devices: list[str]) -> list[str]:
         """Save the account's devices as Octopus lists them now in the
@@ -497,28 +587,72 @@ class OctopusClient:
         return devices
 
     def planned_dispatches(self) -> list[ChargeWindow]:
+        return list(self.read_plan().windows)
+
+    def read_plan(self) -> OctopusPlan:
         """Every enrolled device's plan together: a dispatch for any of them
         bills the whole house off-peak.
 
         The device list is read again every time. If that one query fails for
         a transient reason, the cached list is used rather than failing the
-        refresh; a refused key still fails it.
+        refresh; a refused key still fails it. A device whose plan cannot be
+        read keeps the windows it last had, and fails the refresh only when no
+        other device could be read either.
         """
         with self._session():
             try:
-                listed = self._list_devices()
+                return self._read_plan()
+            except (AttributeError, LookupError, TypeError, ValueError) as exc:
+                raise OctopusProtocolError(
+                    f"Octopus sent a reply of an unexpected shape ({type(exc).__name__})"
+                ) from exc
+
+    def _read_plan(self) -> OctopusPlan:
+        problems: list[str] = []
+        rate_limited = False
+        try:
+            listed = self._list_devices()
+        except OctopusAuthError:
+            raise
+        except OctopusError as exc:
+            # Without a token the plans would only ask for one again.
+            if not self.credentials.device_ids or self._token is None:
+                raise
+            devices = self.credentials.device_ids
+            problems.append(f"the device list could not be read: {exc}")
+            rate_limited = isinstance(exc, OctopusRateLimitError)
+        else:
+            devices = self._update_devices(listed)
+        read: dict[str, list[ChargeWindow]] = {}
+        failure: OctopusError | None = None
+        for device in devices:
+            try:
+                read[device] = self._planned_dispatches(device)
             except OctopusAuthError:
                 raise
-            except OctopusError:
-                if not self.credentials.device_ids:
-                    raise
-                devices = self.credentials.device_ids
-            else:
-                devices = self._update_devices(listed)
-            windows: list[ChargeWindow] = []
-            for device in devices:
-                windows.extend(self._planned_dispatches(device))
-            return windows
+            except (OctopusQueryError, OctopusProtocolError) as exc:
+                failure = failure or exc
+            except OctopusError as exc:
+                # Rate-limited or unreachable: asking for the rest would only
+                # add load, or wait out another timeout.
+                failure = exc
+                rate_limited = rate_limited or isinstance(exc, OctopusRateLimitError)
+                break
+        if failure is not None:
+            if not read:
+                raise failure
+            problems.append(
+                f"{len(devices) - len(read)} of {len(devices)} devices gave no plan: {failure}"
+            )
+        self._device_windows = {
+            device: read[device] if device in read else self._device_windows.get(device, [])
+            for device in devices
+        }
+        return OctopusPlan(
+            tuple(window for windows in self._device_windows.values() for window in windows),
+            error="; ".join(problems) or None,
+            rate_limited=rate_limited,
+        )
 
     def _planned_dispatches(self, device: str) -> list[ChargeWindow]:
         data = self._query(
@@ -580,6 +714,9 @@ class HubPlanFile:
         self.clock = clock
 
     def planned_dispatches(self) -> list[ChargeWindow]:
+        return list(self.read_plan().windows)
+
+    def read_plan(self) -> OctopusPlan:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -610,7 +747,7 @@ class HubPlanFile:
                 raise OctopusProtocolError("a planned dispatch ends before it starts")
             kind = item.get("kind")
             windows.append(ChargeWindow(start, end, kind if isinstance(kind, str) else "SMART"))
-        return windows
+        return OctopusPlan(tuple(windows), fetched, error)
 
 
 @dataclass
@@ -638,6 +775,8 @@ class OctopusScheduleMonitor:
     _stop: threading.Event = field(default_factory=threading.Event)
     _thread: threading.Thread | None = None
     consecutive_failures: int = 0
+    # Refreshes in a row that Octopus rate-limited, wholly or in part.
+    rate_limits: int = 0
 
     def snapshot(self) -> OctopusSchedule:
         return self._schedule
@@ -648,16 +787,19 @@ class OctopusScheduleMonitor:
         now = self.clock()
         previous = self.snapshot()
         try:
-            fetched = self.client.planned_dispatches()
+            plan = self.client.read_plan()
         except OctopusAuthError:
             raise
         except OctopusError as exc:
             self.consecutive_failures += 1
+            self.rate_limits = self.rate_limits + 1 if isinstance(exc, OctopusRateLimitError) else 0
             schedule = OctopusSchedule(
                 previous.windows, previous.fetched_at, str(exc), previous.dispatches
             )
         else:
             self.consecutive_failures = 0
+            self.rate_limits = self.rate_limits + 1 if plan.rate_limited else 0
+            fetched = list(plan.windows)
             # As Octopus sent them, before a started window is kept below.
             dispatches = tuple(sorted((w for w in fetched if w.end > now), key=lambda w: w.start))
             # Lead time 0: a window still in its lead-in has not started, so
@@ -667,14 +809,23 @@ class OctopusScheduleMonitor:
                 fetched.append(started)
             schedule = OctopusSchedule(
                 tuple(window for window in merge_windows(fetched) if window.end > now),
-                now,
-                None,
+                plan.fetched_at or now,
+                plan.error,
                 dispatches,
             )
-        self._schedule = schedule
-        return schedule
+        return self._publish(schedule)
+
+    def _publish(self, schedule: OctopusSchedule) -> OctopusSchedule:
+        # A new object is what tells the stream to send the plan again, and the
+        # hub's file is read every 15 s but changes every few minutes.
+        if schedule != self._schedule:
+            self._schedule = schedule
+        return self._schedule
 
     def _delay_s(self) -> float:
+        if self.rate_limits:
+            longest = max(self.interval_s, RATE_LIMIT_MAX_DELAY_S)
+            return min(longest, self.interval_s * 2.0 ** min(self.rate_limits - 1, 10))
         if self.consecutive_failures:
             # Retry sooner after a failure, but never faster than once a
             # minute: Octopus rate-limits token requests per account.
@@ -684,8 +835,11 @@ class OctopusScheduleMonitor:
 
     def publish_error(self, message: str) -> None:
         previous = self.snapshot()
-        self._schedule = OctopusSchedule(previous.windows, previous.fetched_at, message)
+        self._publish(
+            OctopusSchedule(previous.windows, previous.fetched_at, message, previous.dispatches)
+        )
         self.consecutive_failures += 1
+        self.rate_limits = 0
 
     def _run(self) -> None:
         while not self._stop.wait(self._delay_s()):

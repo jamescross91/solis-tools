@@ -232,7 +232,8 @@ final class StreamContractTests: XCTestCase {
                 "minimum_current_a": 6.0, "maximum_current_a": 32.0,
                 "total_write_count": 3, "last_error": null,
                 "measured_current_a": 21.8, "charging_power_kw": 4.717,
-                "session_energy_kwh": 6.4, "telemetry_age_s": 1.2
+                "session_energy_kwh": 6.4, "telemetry_age_s": 1.2,
+                "last_frame_age_s": 0.4
               }
             }
             """
@@ -251,6 +252,7 @@ final class StreamContractTests: XCTestCase {
         XCTAssertEqual(hypervolt.chargingPowerKw, 4.717)
         XCTAssertEqual(hypervolt.sessionEnergyKwh, 6.4)
         XCTAssertEqual(hypervolt.telemetryAgeS, 1.2)
+        XCTAssertEqual(hypervolt.lastFrameAgeS, 0.4)
     }
 
     private func schedule(_ json: String) throws -> OctopusScheduleDetails {

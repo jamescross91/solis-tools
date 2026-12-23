@@ -58,6 +58,11 @@ class FakeOctopusApi:
         self.refuse_key = False
         # The devices query alone fails, as when Octopus rate-limits it.
         self.refuse_devices = False
+        # Error code and message to answer an operation with: "token",
+        # "devices", "plans", or a device ID for that device's plan alone.
+        self.errors: dict[str, tuple[str, str]] = {}
+        # Enrolment state per device; None leaves the status out.
+        self.device_states: dict[str, str | None] = {}
         # IDs no longer on the account that Octopus still answers, with an
         # empty plan rather than an error, as it does for a car enrolled again
         # under a new ID. Plans per device; a device not here gets `dispatches`.
@@ -165,6 +170,8 @@ class FakeOctopusApi:
             self.queries.append(query)
             if "obtainKrakenToken" in query:
                 self.token_requests += 1
+                if "token" in self.errors:
+                    return 200, self._error(*self.errors["token"], "obtainKrakenToken")
                 match = re.search(r'APIKey: "([^"]*)"', query)
                 if self.refuse_key or not match or match.group(1) != self.api_key:
                     return 200, self._error(
@@ -181,6 +188,11 @@ class FakeOctopusApi:
                 return 200, {"data": {"viewer": {"accounts": accounts}}}
             if "flexPlannedDispatches" in query:
                 match = re.search(r'deviceId: "([^"]*)"', query)
+                refusal = self.errors.get("plans") or self.errors.get(
+                    match.group(1) if match else ""
+                )
+                if refusal:
+                    return 200, self._error(*refusal, "flexPlannedDispatches")
                 if match and match.group(1) in self.retired_devices:
                     return 200, {"data": {"flexPlannedDispatches": []}}
                 if not match or match.group(1) not in self.devices:
@@ -190,12 +202,16 @@ class FakeOctopusApi:
             if "devices(" in query:
                 if self.refuse_devices:
                     return 200, self._error("KT-CT-1199", "Too many requests.", "devices")
+                if "devices" in self.errors:
+                    return 200, self._error(*self.errors["devices"], "devices")
+                states = {device: self.device_states.get(device, "LIVE") for device in self.devices}
                 devices = [
                     {
                         "id": device,
                         "provider": "HYPERVOLT",
                         "deviceType": "CHARGE_POINTS",
                         "__typename": "SmartFlexChargePoint",
+                        "status": {"currentState": states[device]} if states[device] else None,
                     }
                     for device in self.devices
                 ]

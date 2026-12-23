@@ -45,16 +45,142 @@ proof described under Security. An https address works with any hub.
 
 ### Added
 
+- `hypervolt_actuator.last_frame_age_s` in the stream says how long ago the
+  link to the charger last delivered anything, keepalive replies included.
+  Readings may stop while the car is idle, which made `telemetry_age_s` look
+  the same for an idle charger and a lost one.
 - `HubProvingTransport` in SolisHubKit puts the same check in front of an app's
   own transport, so its tests can play an impostor and see what it is sent.
-
 - `ev-priority battery|ev|balanced` on stdin changes `--ev-priority` on the
   running poller, and `voltage_control.live_settings` says it can. A Wattlark
   hub used to restart the poller for this, and the data logger then refused
   new connections for minutes, so a change took about five minutes to land.
 
+### Changed
+
+- Temperature, inverter state and faults come out of the block every poll
+  already reads, where they used to cost a request of their own every
+  `--slow-interval`. Daily PV energy, the one value outside that block, is read
+  at most once a minute. On a slow data logger a request takes seconds, so the
+  polls that carried one reached the voltage controller late. No read is wider
+  than before, and a logger that refuses the block is polled as it was.
+
+- An Octopus rate limit is waited out for longer each time, up to 15 minutes, and
+  the plan already read is used meanwhile.
+
+- The terminal dashboard redraws its history graphs every ten seconds once it has
+  many samples, instead of reading all of them again for every frame. With six
+  hours kept that was nearly all of its work.
+- The voltage history is kept in SQLite's write-ahead mode. Each limit change cost
+  four waits for the disk on the control loop for the history alone, and now
+  almost none; the recovery journal still waits for every write. An existing file is
+  switched when it is opened. While the monitor runs there are two more files
+  beside it, ending in `-wal` and `-shm`; a program that reads the history needs
+  write access to the folder.
+
 ### Fixed
 
+- "Too many requests" from Octopus is no longer answered with a new token and the
+  same query again, which more than doubled the requests. Only a refused token is
+  replaced, at most once per refresh, and a refused token request says that the API
+  key was refused only when it was. The plan as Octopus sent it (`dispatches`) is
+  kept after such a failure, as the windows already were.
+- One Octopus device without a plan, such as an old car still listed on the
+  account, no longer loses the plan of every other one or stops `octopus-login`
+  from saving the key. Retired devices and unfinished enrolments are left out.
+- Under a Wattlark hub, `octopus_schedule.fetched_at` is when the hub last read
+  Octopus, not when the monitor last read the hub's file, and the hub's error is
+  passed on at once instead of after 15 minutes. An unchanged plan is no longer
+  sent again every 15 seconds.
+- `hypervolt-login` and `octopus-login` always say why they failed. With no
+  internet, an unusable reply, a folder that cannot be written, nothing typed or
+  something typed that is not text they could end in a traceback, and the sign-in
+  forms then said only that the sign-in had failed, as if the password were wrong.
+- A Hypervolt login that is refused without the connection being closed is
+  reported and tried again with a growing delay. The charger showed as connected,
+  with no readings and no error. The delay now also grows when the cloud answers
+  the login and then closes the connection, which was tried again on every cycle.
+- A flood of pings or pongs from Hypervolt's cloud can no longer hold up the control
+  loop for as long as it lasts.
+- The daily voltage summary starts at midnight on the two days the clocks change.
+  It started an hour out, so it could miss the day's first hour or count the last
+  one of the day before.
+- A Hypervolt login service that is failing is no longer reported as having
+  refused the login.
+- A limit the controller has changed always goes back to the household's own,
+  or the monitor says that it has not. It could be left reduced for good after
+  a sample that arrived a little late, an emergency on the other limit, one
+  failed read after an unclean stop, a restart while charging, or a configured
+  maximum lowered below it, and in the last case the monitor would not start
+  again. The rules are in `docs/architecture.md`, "Who owns a limit".
+- Voltage control works on a data logger that takes up to almost 3 s to answer, or
+  4 s with `--timeout 5`.
+  From about 1.4 s a reply every increase, and from 2.1 s every reduction, was
+  refused as too old and handled as a lost connection, so the only Modbus
+  session was dropped again and again and a low voltage was never answered.
+  The meter is now read again just before an increase, an accepted reduction is
+  always sent, and a refused write is held rather than dropping the session.
+- A limit set in the Solis app is never overwritten or exceeded. An emergency
+  cut was counted from the last known limit without looking, so it could raise
+  a lower one; a limit lowered during charging was trimmed on down to 1 kW; and
+  the controller climbed above the chosen value. It is now the most the
+  controller will set until it is changed again, restarts included. Set it to
+  the configured maximum to give the controller its whole range back.
+  The stream says so when it is what stops the import ceiling rising.
+- A limit set outside the configured range suspends control of that direction,
+  with the reason, until it is back in range. It used to stop the monitor. So
+  did a change made during an unconfirmed write, which also kept it from
+  starting again.
+- A limit change that a data logger shows only a few seconds later, or two in a
+  row with no answer, is recognised as the monitor's own. It could be taken for a
+  limit set in the Solis app and then left in place for good.
+- A write the inverter refuses is held and tried again instead of dropping the
+  connection each time.
+- Stopping before a limit left reduced by an earlier unclean stop has been read,
+  or before start-up has finished with it, says that it is still reduced, and the
+  next start returns it.
+- Voltage control works on a slow data logger that refuses block reads. Every
+  voltage was too old to act on from 2 s a reply.
+- An emergency cut at low voltage brings the battery's charging back in steps.
+  The cut stopped the charging, that read as the end of it, and the full limit
+  came straight back: the supply dropped under its minimum about every 20
+  seconds. A restore also waits for the voltage to be clear.
+- An emergency cut counts from the power being imported, not from the limit, so
+  the first one already helps when the limit is well above the import.
+- An emergency cuts the car even when the import ceiling is already at its 1 kW
+  floor. The car's cut was a share of the ceiling's, which was then nothing, so
+  a car drawing 7 kW kept it. It is now cut by the emergency step itself, and
+  not again until the charger has had time to follow.
+- A damaged, locked or full voltage history file no longer stops the monitor.
+  It only feeds charts, but any error in it ended the readings and the voltage
+  protection, and a damaged file did so again at every start. It is now a
+  warning; a damaged file is renamed and a new one started.
+- A credentials file for Hypervolt or Octopus that is not text turns that feature off
+  for the run, like any other damaged one, instead of stopping the monitor.
+- Hypervolt's cloud can no longer hold up or stop the monitor. Signing in ran on
+  the control loop, so a cloud that did not answer stopped readings and limit
+  changes for ten seconds or more at every attempt. It now runs in the
+  background. A reply cut short or without the expected fields, a connection
+  reset at the wrong moment, or a token that could not be saved ended the
+  monitor, the last reported as the inverter being unreachable.
+- A new Hypervolt token is saved as soon as it arrives. It was saved only once the
+  whole connection had succeeded, so a restart in between went back to a token
+  that may already have been spent.
+- A Hypervolt connection closed straight after the login is retried with a growing
+  delay, not on every poll.
+- A meter voltage out of range, as in a power cut, no longer hides the rest of
+  the readings or stops the monitor from starting. Control is suspended, with
+  the reason, until the voltage reads normally.
+- A data logger that accepts a connection and then closes it is dialled with the
+  same growing delay as one that refuses. It was dialled on every poll.
+- Export control starts when import control is off, whatever the unused import
+  limit register holds, and an unanswered read of a register that is only for
+  diagnostics no longer stops the monitor from starting.
+- A value the inverter will not take in full is no longer a lost connection.
+- With no room on the disk for the recovery journal the limits are held where
+  they are and the stream says why, instead of the connection being dropped on
+  every poll. A small `.spare` file beside the journal keeps cuts possible, and
+  the household's limit is handed back even without a record.
 - The import ceiling rises again while import is pinned at it. Import the
   controller had released by raising the ceiling was discounted from demand,
   and over a charge that discount grew to the whole headroom, so the ceiling
