@@ -115,6 +115,7 @@ limits.
 | `HubProvingTransport` | The same check around a transport of your own, for tests |
 | `HubAdminClient`, `HubSettingsState`, `HubControlSettings` | Reading and saving the hub's control settings, and its Hypervolt and Octopus sign-ins |
 | `ChargeOrderSettings`, `ChargeOrderWording`, `HubApplyPrompt` | Who gets the grid power, as a form edits it, with the words both apps use and what to ask before applying |
+| `HubMovedEdit` | A form's edit moved onto settings that were changed elsewhere, and what to tell the person |
 | `HubCredentials` | Keychain storage, with an `accessGroup` parameter so a widget can share the credentials later |
 
 `HubEvent` is `connected(endpoint)`, `hello`, `snapshot`, `sample`,
@@ -172,19 +173,38 @@ running poller takes without a restart.
 - `applyPrompt(for:)` gives the button's label and, only when there may be a
   restart, a warning to confirm.
 - The list is empty until a poller that has just started sends its first
-  sample, and stays empty in a form loaded before then. When
-  `liveSettingsMayBeOutOfDate` is true, read the settings again before asking,
-  and also whenever the screen opens with no unapplied edit. Keep only
-  `state.takingLiveSettings(from: later)`, so an edit is not lost. If that read
-  fails, pass `couldNotReadAgain: true`, which says that the poller may have to
-  restart.
+  sample, and stays empty in a form loaded before then. The read before asking,
+  below, brings it up to date.
 - With voltage control off, turning Octopus on or off restarts nothing. The hub
   reads Octopus itself and acts on it at once.
 
-**After a save.** `saveConfirmation(replacing:)` on the hub's answer, given the
-settings it had before, says whether the poller is restarting, the settings are
-in use now, or they wait for control to be turned on. Show it only while the
-form still matches what was saved.
+**Settings changed elsewhere.** `save(_:)` sends every setting, so a form read
+before another app changed one would put the old value back. Read the settings
+again whenever the screen opens and each time the person taps Apply, before
+asking or saving anything.
+
+- Give the answer to `state.movingEdit(draft, onto: later)`, then make `later`
+  the state and the result's `draft` the draft. Without an edit that is the
+  hub's settings as they are now. With one, the settings the person changed stay
+  as they have them and the rest are the hub's. Clear any text kept for the
+  number fields if the settings differ.
+- When the result has a `notice`, show it and apply nothing. The person looks at
+  the settings and taps Apply again.
+- Keep a copy of the draft from the tap. If the draft is different once the hub
+  has answered, someone was still typing: apply nothing until the next tap.
+- If the hub does not answer that read, pass `couldNotReadAgain: true` to
+  `applyPrompt`. The prompt then always has a warning, so always confirm it.
+- A sign-in's answer holds the settings too. Take it in the same way, or, while
+  a save is on its way, take only `state.takingLiveSettings(from: answer)`.
+
+**After a save.** A number field that is cleared goes back to the saved figure,
+not to the one from before the save. An edit made while the hub was answering is
+kept with `draft.movingEdit(from: sent, onto: state.settings)`.
+
+`saveConfirmation(replacing:)` on the hub's answer, given the settings it had
+before, says whether the poller is restarting, the settings are in use now, or
+they wait for control to be turned on. Show it only while the form still matches
+what was saved.
 
 ## A minimal SwiftUI example
 

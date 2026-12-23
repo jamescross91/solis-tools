@@ -396,6 +396,67 @@ extension HubControlSettings {
     }
 }
 
+extension HubControlSettings {
+    /// These settings, edited from `base`, as an edit of `later` instead. What
+    /// the person changed stays as they have it, and the rest is as in `later`.
+    ///
+    /// For a form whose hub has been given other settings since it was read.
+    /// All of them are sent at once, so without this a new charge order would
+    /// also put back the import limit from before.
+    public func movingEdit(from base: HubControlSettings, onto later: HubControlSettings) -> HubControlSettings {
+        var moved = later
+        moved.chargeOrderFigures = chargeOrderFigures
+        func keep<Value: Equatable>(_ setting: WritableKeyPath<HubControlSettings, Value>) {
+            if self[keyPath: setting] != base[keyPath: setting] {
+                moved[keyPath: setting] = self[keyPath: setting]
+            }
+        }
+        /// Nil stays nil: a hub that does not know a setting refuses it.
+        func keepIfKnown<Value: Equatable>(_ setting: WritableKeyPath<HubControlSettings, Value?>) {
+            if later[keyPath: setting] != nil { keep(setting) }
+        }
+        keep(\.dynamicVoltageEnabled)
+        keep(\.dynamicImportEnabled)
+        keep(\.dynamicExportEnabled)
+        keep(\.minimumVoltage)
+        keep(\.maximumVoltage)
+        keep(\.voltageSafetyMargin)
+        keep(\.voltageDeadband)
+        keep(\.maximumImportKw)
+        keep(\.importHeadroomKw)
+        keep(\.exportHeadroomKw)
+        keep(\.maximumExportKw)
+        keep(\.siteExportPermissionKw)
+        keep(\.increaseStepW)
+        keep(\.reductionStepW)
+        keep(\.nearLimitReductionW)
+        keep(\.emergencyReductionW)
+        keep(\.controlSettleTime)
+        keep(\.controlActivationDelay)
+        keep(\.controlDeactivationDelay)
+        keep(\.importActivationKw)
+        keep(\.exportActivationKw)
+        keep(\.minimumWriteInterval)
+        keep(\.hypervoltEnabled)
+        keep(\.evPriority)
+        keep(\.octopusEnabled)
+        keepIfKnown(\.batteryFirstKw)
+        keepIfKnown(\.batteryFirstUntilPercent)
+        keepIfKnown(\.evFirstKw)
+        keepIfKnown(\.evSharePercent)
+        return moved
+    }
+}
+
+/// A form's draft once its hub has been read again.
+public struct HubMovedEdit: Sendable, Equatable {
+    public let draft: HubControlSettings
+    /// What to tell the person before they apply it, or nil when there is
+    /// nothing to say: the hub's settings are the ones the form was read with,
+    /// or there was no edit.
+    public let notice: String?
+}
+
 /// What applying an edit asks of the person first.
 public struct HubApplyPrompt: Sendable, Equatable {
     /// The words on the button that applies it.
@@ -421,17 +482,34 @@ extension HubSettingsState {
         return liveSettings.map { draft.differs(from: settings, onlyIn: $0) }
     }
 
-    /// Whether to read the settings again before `applyPrompt`. A hub knows
-    /// what its poller takes only once that poller has sent a sample, so the
-    /// answer to a save that started one says nothing is live, and would go on
-    /// saying it for as long as the form stayed loaded.
+    /// Whether nothing being live may only mean that the hub could not tell yet.
+    /// It knows what its poller takes only once that poller has sent a sample,
+    /// so the answer to a save that started one says nothing is live, and would
+    /// go on saying it for as long as the form stayed loaded.
     public var liveSettingsMayBeOutOfDate: Bool {
         settings.dynamicVoltageEnabled && liveSettings?.isEmpty == true
     }
 
-    /// This, with what a later read says about the running poller and the
-    /// accounts. The settings stay as they were, because an edit in a form is
-    /// measured against them.
+    /// `draft`, a form's edit of these settings, on the ones in `later`, which
+    /// the form is to show from then on. The person has not seen those, so when
+    /// there is a `notice` show it and wait for another click before applying.
+    public func movingEdit(_ draft: HubControlSettings, onto later: HubSettingsState) -> HubMovedEdit {
+        guard later.settings != settings else { return HubMovedEdit(draft: draft, notice: nil) }
+        let moved = draft.movingEdit(from: settings, onto: later.settings)
+        guard draft != settings else { return HubMovedEdit(draft: moved, notice: nil) }
+        let changed = "The hub's settings have been changed elsewhere since this form read them. "
+        return HubMovedEdit(
+            draft: moved,
+            notice: changed
+                + (moved == later.settings
+                    ? "They are shown now and already include your changes, so there is nothing to apply."
+                    : "They are shown now, with your changes kept. Look them over, then apply them.")
+        )
+    }
+
+    /// This, with what a later answer says about the running poller and the
+    /// accounts. The settings stay as they were. For an answer that comes while
+    /// a save is on its way: which of the two has the newer settings is not known.
     public func takingLiveSettings(from later: HubSettingsState) -> HubSettingsState {
         HubSettingsState(
             settings: settings,
@@ -446,24 +524,32 @@ extension HubSettingsState {
     }
 
     /// How to ask before `draft` replaces these settings. `couldNotReadAgain`
-    /// is for when `liveSettingsMayBeOutOfDate` and reading them again failed.
+    /// is for when the hub did not answer the read just before. There is then
+    /// always something to confirm, because nobody knows what is being replaced.
     public func applyPrompt(
         for draft: HubControlSettings, couldNotReadAgain: Bool = false
     ) -> HubApplyPrompt {
+        let asRead = applyPrompt(asReadFor: draft)
+        guard couldNotReadAgain else { return asRead }
+        let unknown = " The hub did not answer just now. Anything changed elsewhere since this form read "
+            + "its settings will be put back."
+        let mayBeLive = liveSettingsMayBeOutOfDate && draft.differs(from: settings, onlyIn: Self.chargeOrderNames)
+        if let warning = asRead.warning, !mayBeLive {
+            return HubApplyPrompt(label: asRead.label, warning: warning + unknown)
+        }
+        return HubApplyPrompt(
+            label: "Apply",
+            warning: "The hub's poller may have to restart for this, which pauses voltage control "
+                + "for a few seconds." + unknown
+        )
+    }
+
+    private func applyPrompt(asReadFor draft: HubControlSettings) -> HubApplyPrompt {
         let restart = HubApplyPrompt(
             label: "Apply and restart the hub's poller",
             warning: "The hub's poller stops, restores the inverter's limits, then starts again with "
                 + "these settings. Voltage control pauses for a few seconds while it does."
         )
-        if couldNotReadAgain, liveSettingsMayBeOutOfDate,
-            draft.differs(from: settings, onlyIn: Self.chargeOrderNames)
-        {
-            return HubApplyPrompt(
-                label: "Apply",
-                warning: "The hub's poller may have to restart for this, which pauses voltage control "
-                    + "for a few seconds."
-            )
-        }
         if let live = appliesWithoutRestart(draft) {
             return live ? HubApplyPrompt(label: "Apply", warning: nil) : restart
         }

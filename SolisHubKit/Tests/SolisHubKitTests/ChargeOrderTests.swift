@@ -450,4 +450,115 @@ final class ChargeOrderTests: XCTestCase {
             "Saved. The hub will use these settings when dynamic control is on."
         )
     }
+
+    // MARK: Settings changed elsewhere
+
+    /// Every setting on its own, by its name on the wire, so that one added
+    /// later and left out of the move shows here.
+    func testEachSettingThatWasEditedIsKeptAndTheRestAreTheHubs() throws {
+        let base = try state(live: Self.allLive).settings
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let fields = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: encoder.encode(base)) as? [String: Any]
+        )
+        XCTAssertEqual(fields.count, 29)
+        /// `base` with `names` changed, by an amount that says who did it.
+        func changing(_ names: some Sequence<String>, by amount: Int) throws -> HubControlSettings {
+            var changed = fields
+            for name in names {
+                switch try XCTUnwrap(fields[name]) {
+                case let text as String: changed[name] = "\(text)\(amount)"
+                case let number as NSNumber where name.hasSuffix("_enabled"): changed[name] = !number.boolValue
+                case let number as NSNumber: changed[name] = number.intValue + amount
+                default: XCTFail(name)
+                }
+            }
+            return try StreamDecoder.makeJSONDecoder().decode(
+                HubControlSettings.self, from: JSONSerialization.data(withJSONObject: changed)
+            )
+        }
+        for name in fields.keys {
+            let edit = try changing([name], by: 1)
+            XCTAssertNotEqual(edit, base, name)
+            let others = fields.keys.filter { $0 != name }
+            let later = try changing(others, by: 2)
+            let both = edit.movingEdit(from: base, onto: later)
+            XCTAssertNotEqual(both, later, name)
+            // Taking the hub's changes off again leaves the edit alone.
+            XCTAssertEqual(both.movingEdit(from: later, onto: base), edit, name)
+            // Changed in both places, the person's is kept.
+            XCTAssertEqual(edit.movingEdit(from: base, onto: try changing([name], by: 2)), edit, name)
+        }
+        let later = try changing(fields.keys, by: 2)
+        XCTAssertEqual(base.movingEdit(from: base, onto: later), later)
+    }
+
+    func testAnEditIsNotMovedToASettingTheHubDoesNotKnow() throws {
+        let base = try state(live: Self.allLive).settings
+        var draft = base
+        draft.chargeOrder.choose("battery", saved: base.chargeOrder)
+        draft.chargeOrder.hasBatteryLimit = true
+        draft.chargeOrder.batteryLimitKw = 6
+        draft.chargeOrder.hasBatteryLimit = false
+        draft.chargeOrder.hasBatteryLimit = true
+        // The hub was put back to an older version.
+        var later = base
+        later.batteryFirstKw = nil
+        let moved = draft.movingEdit(from: base, onto: later)
+        XCTAssertEqual(moved.evPriority, "battery")
+        XCTAssertNil(moved.batteryFirstKw)
+        // A switch's last figure is the form's own memory.
+        XCTAssertEqual(moved.chargeOrder.batteryLimitKw, 6)
+    }
+
+    func testAMovedEditIsPointedOutOnlyWhenThereIsOne() throws {
+        let before = try state(live: Self.allLive)
+        let later = try StreamDecoder.makeJSONDecoder().decode(
+            HubSettingsState.self,
+            from: Data(
+                HubAdminClientTests.stateJSON
+                    .replacingOccurrences(of: "\"maximum_import_kw\": 23.0", with: "\"maximum_import_kw\": 8.0")
+                    .utf8
+            )
+        )
+        var draft = before.settings
+        XCTAssertEqual(
+            before.movingEdit(draft, onto: later), HubMovedEdit(draft: later.settings, notice: nil)
+        )
+        draft.minimumVoltage = 210
+        XCTAssertEqual(before.movingEdit(draft, onto: before), HubMovedEdit(draft: draft, notice: nil))
+        let moved = before.movingEdit(draft, onto: later)
+        XCTAssertEqual(moved.draft.maximumImportKw, 8)
+        XCTAssertEqual(moved.draft.minimumVoltage, 210)
+        XCTAssertTrue(try XCTUnwrap(moved.notice).contains("your changes kept"))
+        // The same change made in both places leaves nothing to apply.
+        var same = before.settings
+        same.maximumImportKw = 8
+        let done = before.movingEdit(same, onto: later)
+        XCTAssertEqual(done.draft, later.settings)
+        XCTAssertTrue(try XCTUnwrap(done.notice).contains("nothing to apply"))
+    }
+
+    /// Nobody knows what is being replaced, so nothing goes in unasked.
+    func testEveryPromptWarnsWhenTheHubDidNotAnswer() throws {
+        let edits: [(inout HubControlSettings) -> Void] = [
+            { $0.evPriority = "battery" }, { $0.minimumVoltage = 210 }, { $0.octopusEnabled.toggle() },
+        ]
+        for (live, control) in [(Self.allLive, true), ("[]", true), ("[]", false), (nil, true)] as [(String?, Bool)] {
+            let hub = try state(live: live, control: control)
+            for edit in edits {
+                var draft = hub.settings
+                edit(&draft)
+                let warning = try XCTUnwrap(hub.applyPrompt(for: draft, couldNotReadAgain: true).warning)
+                XCTAssertTrue(warning.contains("did not answer"), warning)
+            }
+        }
+        let hub = try state(live: Self.allLive)
+        var draft = hub.settings
+        draft.evPriority = "battery"
+        let prompt = hub.applyPrompt(for: draft, couldNotReadAgain: true)
+        XCTAssertEqual(prompt.label, "Apply")
+        XCTAssertTrue(try XCTUnwrap(prompt.warning).contains("may have to restart"))
+    }
 }

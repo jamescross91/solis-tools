@@ -1992,6 +1992,13 @@ class VoltageControlRuntime:
         )
         self._event(self.controller.decision, None, None, None, message)
 
+    def _note_car_limit(self) -> None:
+        if self.sharing is None or self.hypervolt_actuator is None:
+            return
+        limit_ma = self.hypervolt_actuator.commanded_ma
+        if limit_ma is not None:
+            self.sharing.note_limit(limit_ma / 1000)
+
     def _lift_conservative_holds(self, now: float) -> None:
         if not self.conservative_holds or not self._fresh():
             return
@@ -2432,6 +2439,7 @@ class VoltageControlRuntime:
         self.car_cut_unlogged = False
         self._lift_conservative_holds(now)
         self._note_battery_level(reading.state_of_charge, now)
+        self._note_car_limit()
         if age > self.configuration.stale_age_s:
             return self.controller.communication_unavailable()
         if reading.meter_voltage_v is None:

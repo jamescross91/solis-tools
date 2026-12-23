@@ -229,6 +229,10 @@ is remembered for when the ceiling holds it back.
   passed. Until then the limit it reports is the old one. A cut for the voltage
   does not wait. It is worked out from the reported limit, so within those 20 s
   it asks for the lower of its own result and the command still on its way.
+  Once a poll has seen the charger report the commanded limit, that command is
+  done with: a limit set by hand after it is what the next cut is worked out
+  from. One set before any poll saw the report cannot be told from the old
+  limit, so a cut within the 20 s may take the car to the lower figure.
 - An emergency, a voltage reduction, a trim that moves the register, stale
   telemetry or an unknown current limit means no move.
 - Once settled, a quiet house needs no commands at all.

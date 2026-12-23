@@ -379,6 +379,46 @@ class CutTests(unittest.TestCase):
         *_, car_ma = bench.cut(0, -500, unconfirmed_a=6.0, **case)
         self.assertGreater(car_ma, 14_000)
 
+    def test_a_limit_set_by_hand_after_the_command_was_confirmed_is_kept(self):
+        """The next cut used to send the confirmed 10 A again for 20 s, and took
+        5 kW from the car for a cut of 500 W. The car pauses while the charger
+        confirms, so neither the split nor the charge order looks at that poll."""
+        for name in ("battery first", "car first", "share of 50%"):
+            for confirmed in (True, False):
+                with self.subTest(order=name, confirmed=confirmed):
+                    bench = Bench(self, limit_raw=140, **ORDERS[name])
+                    bench.step(0)
+                    bench.charger_answers = False
+                    sample = GridTelemetrySample(1, 240.0, -8.0, "Charging", ev_charging=True)
+                    self.assertTrue(bench.runtime._command_car(10_000, sample, 1))
+                    if confirmed:
+                        bench.state.max_current_ma = bench.state.true_milli_amps = 10_000
+                    bench.state.charging = False
+                    bench.step(2)
+                    bench.state.charging = True
+                    bench.state.max_current_ma = bench.state.true_milli_amps = 32_000
+                    decision = bench.step(7, volts=214)
+                    self.assertTrue(decision.emergency)
+                    self.assertEqual(len(bench.asked), 2)
+                    if confirmed:
+                        # 2 kW off 32 A, or less where the battery gives some.
+                        self.assertGreaterEqual(bench.asked[1], 32_000 - 2_000_000 / 214 - 1)
+                    else:
+                        self.assertEqual(bench.asked[1], 10_000)
+
+    def test_an_old_limit_that_looks_like_a_newer_cut_does_not_confirm_it(self):
+        """The charger is at 10 A with 16 A on its way when the voltage asks for
+        9.6 A. It reports 10 A, then 16 A, and the 9.6 A is still to come."""
+        sharing = ChargeSharing(configuration(), 6, 32)
+        sharing.note_command(0, 16.0)
+        sharing.note_limit(10.0)
+        sharing.note_command(5, 9.6)
+        sharing.note_limit(10.0)
+        sharing.note_limit(16.0)
+        self.assertEqual(sharing.unconfirmed_a(16.0, 8), 9.6)
+        sharing.note_limit(9.0)
+        self.assertIsNone(sharing.unconfirmed_a(32.0, 9))
+
     def test_a_cut_is_not_followed_by_a_raise_the_charger_has_no_time_for(self):
         for order in (BATTERY, CAR):
             with self.subTest(order):
@@ -552,6 +592,7 @@ class RuleTests(unittest.TestCase):
                 values = {"limit_a": reported_a, "draw_a": reported_a, **values}
                 sharing = ChargeSharing(configuration(), 6, 32)
                 sharing.note_command(0, asked_a)
+                sharing.note_limit(reported_a)
                 self.assertEqual(set(self.ticks(sharing, 20, **values)), {None})
                 # It may have been lost, so it is not waited for any longer.
                 self.assertIsNotNone(self.first_move(sharing, 11, **values))

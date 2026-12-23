@@ -62,8 +62,12 @@ final class HubControlModel: ObservableObject {
     @Published var showsAdvanced = false {
         didSet { entries.setUsable(usableFigures) }
     }
-    /// The hub could not say again what its poller takes without a restart.
+    /// The hub did not answer when it was read again before applying.
     @Published private var couldNotReadAgain = false
+    /// Says that the hub's settings turned out to have been changed elsewhere
+    /// and the edit is now on top of those. Nothing is applied until the person
+    /// has seen that and clicked again.
+    @Published private(set) var changedElsewhere: String?
     @Published private(set) var applyState: ActionState = .idle
     @Published private(set) var hypervoltState: ActionState = .idle
     @Published private(set) var octopusState: ActionState = .idle
@@ -78,6 +82,9 @@ final class HubControlModel: ObservableObject {
     private(set) var loadedTarget: HubAdminTarget?
     private var client: HubAdminClient?
     private var generation = 0
+    /// The generation of a save the hub has not answered yet.
+    private var savingGeneration: Int?
+    private var isSaving: Bool { savingGeneration == generation }
     /// The last load was cancelled half way, so it will never report back. The
     /// view cancels one whenever what it follows changes.
     private var loadCancelled = false
@@ -159,8 +166,9 @@ final class HubControlModel: ObservableObject {
     func targetChanged(to target: HubAdminTarget?) async {
         guard target != loadedTarget || loadState == .idle || target == nil else {
             // The form is being opened again on what was read before.
-            if loadState == .loaded, !hasChanges, entries.problem == nil, applyState != .running {
-                await readLiveSettings()
+            if loadState == .loaded, applyState != .running {
+                if !hasChanges { changedElsewhere = nil }
+                await readAgain()
             }
             return
         }
@@ -207,6 +215,7 @@ final class HubControlModel: ObservableObject {
             self.state = state
             loadedTarget = target
             couldNotReadAgain = false
+            changedElsewhere = nil
             replaceDraft(with: state.settings)
             applyState = .idle
             loadState = .loaded
@@ -227,6 +236,7 @@ final class HubControlModel: ObservableObject {
         state = nil
         loadedTarget = nil
         couldNotReadAgain = false
+        changedElsewhere = nil
         replaceDraft(with: .placeholder)
         loadState = .idle
         applyState = .idle
@@ -244,41 +254,64 @@ final class HubControlModel: ObservableObject {
         return client
     }
 
-    /// Asks the hub again what its poller takes without a restart, and who it
-    /// is signed in as. Nothing else in the answer is taken, so an edit is
-    /// kept. False when the hub did not answer.
+    /// Shows what the hub says now. An edit is moved onto its settings.
+    private func take(_ later: HubSettingsState) {
+        guard let before = state else { return }
+        let moved = before.movingEdit(draft, onto: later)
+        state = later
+        couldNotReadAgain = false
+        guard later.settings != before.settings else { return }
+        replaceDraft(with: moved.draft)
+        changedElsewhere = moved.notice
+        // What it says was in use may not be any more.
+        if case .succeeded = applyState {
+            applyState = .idle
+        }
+    }
+
+    /// Asks the hub for its settings again, for a form that may have been
+    /// loaded for weeks. False when the hub did not answer.
     @discardableResult
-    private func readLiveSettings() async -> Bool {
+    private func readAgain() async -> Bool {
         guard let client else { return false }
         let mine = generation
         let before = state
         let later = try? await client.settings()
-        // A save, a sign-in or another load that finished meanwhile knows better.
-        guard mine == generation, state == before else { return true }
+        // A save or another load knows better, whether or not it is done.
+        guard mine == generation, !isSaving, let state, state.settings == before?.settings else { return true }
         guard let later else { return false }
-        state = before?.takingLiveSettings(from: later)
-        couldNotReadAgain = false
+        // And so does a sign-in that finished meanwhile, about the accounts.
+        take(state == before ? later : later.takingLiveSettings(from: state))
         return true
     }
 
-    /// How to ask before applying the draft, from what the hub's poller takes
-    /// now, or nil when there is nothing to apply after all.
+    /// How to ask before applying the draft, from what the hub says now, or nil
+    /// when it is not to be applied: there is nothing to apply after all, or
+    /// what was on screen at the click is not what would be sent.
     func prepareToApply(for target: HubAdminTarget?) async -> HubApplyPrompt? {
         guard client(for: target, fail: { applyState = .failed($0) }) != nil else { return nil }
         guard canApply else { return nil }
-        if state?.liveSettingsMayBeOutOfDate == true {
-            let mine = generation
-            applyState = .running
-            let answered = await readLiveSettings()
-            guard mine == generation else { return nil }
-            couldNotReadAgain = !answered
-            applyState = .idle
+        let clicked = draft
+        let mine = generation
+        changedElsewhere = nil
+        applyState = .running
+        let answered = await readAgain()
+        guard mine == generation else { return nil }
+        couldNotReadAgain = !answered
+        applyState = .idle
+        guard changedElsewhere == nil else { return nil }
+        // The fields stay open during the read, and 1 is typed on the way to 12.
+        guard draft == clicked else {
+            applyState = .failed("Not applied: a setting was changed while the hub was being asked. Apply again.")
+            return nil
         }
         return canApply ? applyPrompt : nil
     }
 
     func apply(for target: HubAdminTarget?) async {
         guard let client = client(for: target, fail: { applyState = .failed($0) }) else { return }
+        // Found out since the person was asked, so they have yet to see it.
+        guard changedElsewhere == nil else { return }
         if let problem {
             applyState = .failed(problem)
             return
@@ -286,21 +319,25 @@ final class HubControlModel: ObservableObject {
         let settings = draft
         let previous = state?.settings ?? settings
         let mine = generation
+        // A field cleared from here on goes back to the figure being sent. Its
+        // text remembered the one from before, which would come back as an edit.
+        let typed = entries
+        entries.clear()
+        savingGeneration = mine
         applyState = .running
         do {
             let state = try await client.save(settings)
             guard mine == generation else { return }
+            savingGeneration = nil
             self.state = state
             couldNotReadAgain = false
             // Anything typed while the hub was answering stays, as an edit.
-            if draft == settings {
-                var saved = state.settings
-                saved.chargeOrderFigures = draft.chargeOrderFigures
-                draft = saved
-            }
+            draft = draft.movingEdit(from: settings, onto: state.settings)
             applyState = .succeeded(state.saveConfirmation(replacing: previous))
         } catch {
             guard mine == generation else { return }
+            savingGeneration = nil
+            entries.putBack(typed)
             applyState = .failed(error.localizedDescription)
         }
     }
@@ -309,6 +346,7 @@ final class HubControlModel: ObservableObject {
         if let state {
             replaceDraft(with: state.settings)
         }
+        changedElsewhere = nil
         applyState = .idle
     }
 
@@ -354,14 +392,12 @@ final class HubControlModel: ObservableObject {
         }
     }
 
-    /// A sign-in answers with the whole settings state; only the accounts are
-    /// taken from it, so an unapplied edit in the form is kept.
+    /// A sign-in answers with the whole settings state, as a read does.
     private func accountsChanged(_ updated: HubSettingsState) {
-        let edited = hasChanges
-        state = updated
-        couldNotReadAgain = false
-        if !edited, updated.settings != draft {
-            replaceDraft(with: updated.settings)
+        if isSaving {
+            state = state?.takingLiveSettings(from: updated)
+        } else {
+            take(updated)
         }
     }
 
@@ -480,7 +516,8 @@ struct HubControlSettingsSection: View {
     }
 
     /// A change the running poller takes up goes straight in: there is no
-    /// restart to agree to, and the order is something people flip often.
+    /// restart to agree to, and the order is something people flip often. The
+    /// hub has then just said that its settings are the ones on screen.
     private func confirmOrApply() {
         let target = hubSettings.adminTarget
         Task {
@@ -587,6 +624,7 @@ struct HubControlSettingsSection: View {
                     .controlSize(.small)
             }
         }
+        FormProblem(text: model.changedElsewhere)
         FormProblem(text: model.problem)
         outcome(model.applyOutcome)
         Text("The hub checks every value with solis-poll's own rules before it changes anything.")

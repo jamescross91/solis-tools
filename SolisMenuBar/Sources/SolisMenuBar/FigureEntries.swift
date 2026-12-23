@@ -121,6 +121,12 @@ struct FigureEntries {
         entries = [:]
     }
 
+    /// Takes back what `clear` dropped, except where there is newer text.
+    mutating func putBack(_ earlier: FigureEntries) {
+        entries.merge(earlier.entries) { newer, _ in newer }
+        setUsable(usable)
+    }
+
     /// What `field` shows for a setting at `value`: the text as typed while it
     /// still stands for that, or the setting if something else has changed it.
     func text(for field: FigureFieldID, value: Double) -> String {

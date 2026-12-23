@@ -1464,7 +1464,11 @@ class ChargeSharing:
         self.level_judged = False
         self.level_differs_since: float | None = None
         self.commanded_at: float | None = None
+        # None once the charger has confirmed it: a limit that differs after that
+        # was set by hand, and is not the one from before the command.
         self.commanded_a: float | None = None
+        # Whether the limit reported now may be from before an earlier command.
+        self.overtook = False
         self.holding_since: float | None = None
         self.points: deque[_SharingPoint] = deque()
         # What the battery takes when nothing holds it back, once seen.
@@ -1482,8 +1486,27 @@ class ChargeSharing:
     def note_command(self, now: float, amps: float) -> None:
         """The car has been given another current: both waits start again."""
         self.commanded_at = now
+        self.overtook = self.commanded_a is not None
         self.commanded_a = amps
         self.holding_since = None
+
+    def note_limit(self, limit_a: float) -> None:
+        """Take the limit the charger reports from every poll, because the one
+        that confirms a command may come while nothing else is looked at."""
+        if self.commanded_a is None:
+            return
+        if not self._reports(limit_a, self.commanded_a):
+            self.overtook = False
+        elif not self.overtook:
+            # With a raise and then a small cut on their way, the limit from
+            # before both looks like the cut. It counts once another was seen.
+            self.commanded_a = None
+
+    @staticmethod
+    def _reports(limit_a: float, commanded_a: float) -> bool:
+        """Less than an amp, the smallest command, but room for a charger that
+        rounds a cut down to whole amps."""
+        return abs(limit_a - commanded_a) < 1
 
     def _hands_over_at_a_level(self) -> bool:
         c = self.configuration
@@ -1566,9 +1589,7 @@ class ChargeSharing:
             self.commanded_at is None
             or self.commanded_a is None
             or now - self.commanded_at >= self.FOLLOW_S
-            # Less than an amp, the smallest command, but room for a charger
-            # that rounds a cut down to whole amps.
-            or abs(limit_a - self.commanded_a) < 1
+            or self._reports(limit_a, self.commanded_a)
         ):
             return None
         return self.commanded_a

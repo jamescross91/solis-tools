@@ -138,6 +138,10 @@ proof described under Security. An https address works with any hub.
   Apply or Save and connect straight after typing could send the figure from
   before. Text that is not a number blocks both and names the field, and a figure
   in a field that is hidden or greyed no longer does.
+- The menu bar reads the hub's settings again before it applies a change. A form
+  left open used to put back whatever another app had changed since, such as a
+  lower import limit. It now keeps the edit, shows the hub's own values for the
+  rest, and asks for another click.
 - A kW setting that is infinite, or too large to convert to watts, is
   refused with the name of its flag. It used to end the program with a traceback,
   and a Wattlark hub that was sent one closed the connection without an answer.
