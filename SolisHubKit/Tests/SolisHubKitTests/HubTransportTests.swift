@@ -1,84 +1,10 @@
-import CryptoKit
 import Foundation
 import XCTest
 @testable import SolisHubKit
 
-/// A minimal WebSocket server: it answers the upgrade and then sends one text
-/// frame, so a close can land while the handshake is genuinely in flight.
-private final class UpgradeServer: @unchecked Sendable {
-    let port: UInt16
-    private let listener: Int32
-
-    init() throws {
-        // The client closes mid-handshake on purpose, so a write can hit a
-        // closed socket; without this it kills the whole test process.
-        signal(SIGPIPE, SIG_IGN)
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        var address = sockaddr_in()
-        address.sin_family = sa_family_t(AF_INET)
-        address.sin_addr.s_addr = inet_addr("127.0.0.1")
-        address.sin_port = 0
-        let bound = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard bound == 0, listen(fd, 16) == 0 else {
-            Darwin.close(fd)
-            throw XCTSkip("could not open a local listener")
-        }
-        var assigned = sockaddr_in()
-        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-        _ = withUnsafeMutablePointer(to: &assigned) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                getsockname(fd, $0, &length)
-            }
-        }
-        listener = fd
-        port = UInt16(bigEndian: assigned.sin_port)
-        Thread.detachNewThread { [self] in accept() }
-    }
-
-    deinit { Darwin.close(listener) }
-
-    private func accept() {
-        while true {
-            let client = Darwin.accept(listener, nil, nil)
-            if client < 0 { return }
-            Thread.detachNewThread { [self] in serve(client) }
-        }
-    }
-
-    private func serve(_ client: Int32) {
-        defer { Darwin.close(client) }
-        var request = Data()
-        var byte: UInt8 = 0
-        while !request.suffix(4).elementsEqual([13, 10, 13, 10]) {
-            guard read(client, &byte, 1) == 1 else { return }
-            request.append(byte)
-        }
-        let text = String(decoding: request, as: UTF8.self)
-        guard let line = text.split(separator: "\r\n").first(where: {
-            $0.lowercased().hasPrefix("sec-websocket-key:")
-        }) else { return }
-        let key = line.split(separator: ":", maxSplits: 1)[1].trimmingCharacters(in: .whitespaces)
-        let digest = Insecure.SHA1.hash(
-            data: Data((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8)
-        )
-        let accept = Data(digest).base64EncodedString()
-        let response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
-            + "Connection: Upgrade\r\nSec-WebSocket-Accept: \(accept)\r\n\r\n"
-        let payload = Array("hello".utf8)
-        var frame: [UInt8] = [0x81, UInt8(payload.count)]
-        frame.append(contentsOf: payload)
-        _ = Array(response.utf8).withUnsafeBufferPointer { write(client, $0.baseAddress, $0.count) }
-        _ = frame.withUnsafeBufferPointer { write(client, $0.baseAddress, $0.count) }
-        // Hold the connection open: the client decides when it ends.
-        Thread.sleep(forTimeInterval: 5)
-    }
-}
-
 final class HubTransportTests: XCTestCase {
+    private let auth = HubAuth(token: "a-token-for-the-hub-on-this-machine")
+
     /// The address list changing while the first handshake is in flight is
     /// what Bonjour resolving the chosen hub does a few milliseconds after
     /// every launch. The client wedged on it for good, with no error and no
@@ -86,12 +12,12 @@ final class HubTransportTests: XCTestCase {
     /// change at a different point of the handshake; every one must end in a
     /// result.
     func testChangingEndpointsDuringTheHandshakeStillReachesAResult() async throws {
-        let server = try UpgradeServer()
+        let server = try LocalHub(.hub(token: auth.token))
         let name = HubEndpoint(kind: .lan, baseURL: URL(string: "http://localhost:\(server.port)")!)
         let address = HubEndpoint(kind: .lan, baseURL: URL(string: "http://127.0.0.1:\(server.port)")!)
 
         for delayMicroseconds in [0, 500, 1_000, 2_000, 3_000, 4_000, 6_000, 10_000] {
-            let client = HubClient(auth: HubAuth(token: "unused"))
+            let client = HubClient(auth: auth)
             let outcome = Task { () -> Bool in
                 var sawNoEndpoint = false
                 for await event in client.events {
@@ -132,14 +58,14 @@ final class HubTransportTests: XCTestCase {
     /// Whatever URLSession does with a cancelled upgrade, close() itself must
     /// fail a receive that is waiting, so nothing above it can be left hanging.
     func testClosingDuringTheHandshakeNeverLeavesAReceivePending() async throws {
-        let server = try UpgradeServer()
+        let server = try LocalHub(.hub(token: auth.token))
         let endpoint = HubEndpoint(
             kind: .lan, baseURL: URL(string: "http://127.0.0.1:\(server.port)")!
         )
         let transport = URLSessionHubTransport()
 
         for delayMicroseconds in stride(from: 0, through: 12_000, by: 1_000) {
-            let socket = try await transport.open(endpoint, headers: [:])
+            let socket = try await transport.open(endpoint, headers: auth.headers(for: .lan))
             let receive = Task { () -> Void in
                 _ = try? await socket.receive()
             }
@@ -168,11 +94,11 @@ final class HubTransportTests: XCTestCase {
     }
 
     func testReceiveAfterCloseFailsImmediately() async throws {
-        let server = try UpgradeServer()
+        let server = try LocalHub(.hub(token: auth.token))
         let endpoint = HubEndpoint(
             kind: .lan, baseURL: URL(string: "http://127.0.0.1:\(server.port)")!
         )
-        let socket = try await URLSessionHubTransport().open(endpoint, headers: [:])
+        let socket = try await URLSessionHubTransport().open(endpoint, headers: auth.headers(for: .lan))
         socket.close()
         do {
             _ = try await socket.receive()
@@ -180,5 +106,125 @@ final class HubTransportTests: XCTestCase {
         } catch {
             // Any failure is right; what matters is that it does not suspend.
         }
+    }
+
+    // MARK: On real sockets, with the real sessions
+
+    private func endpoint(_ hub: LocalHub, isDiscovered: Bool = false) -> HubEndpoint {
+        HubEndpoint(
+            kind: .lan, baseURL: URL(string: "http://127.0.0.1:\(hub.port)")!, requiresProof: isDiscovered
+        )
+    }
+
+    func testAProvenHubIsSentTheTokenByBothTransports() async throws {
+        let hub = try LocalHub(.hub(token: auth.token))
+        for isDiscovered in [false, true] {
+            let endpoint = endpoint(hub, isDiscovered: isDiscovered)
+            let entries = try await HubHistoryClient(endpoint: endpoint, auth: auth)
+                .samples(since: nil, resolution: .native)
+            XCTAssertEqual(entries, [])
+            let socket = try await URLSessionHubTransport().open(endpoint, headers: auth.headers(for: .lan))
+            let first = try await socket.receive()
+            XCTAssertEqual(first, "hello")
+            socket.close()
+        }
+        XCTAssertEqual(hub.beyondIdentity.count, 4)
+        XCTAssertTrue(hub.beyondIdentity.allSatisfy { $0.contains("Bearer \(auth.token)") })
+    }
+
+    /// The question is a stranger's business: nothing in it may be a secret.
+    func testTheQuestionCarriesNothingButTheNonce() async throws {
+        let hub = try LocalHub(.raw(LocalHub.response(404, "")))
+        _ = try? await HubHistoryClient(endpoint: endpoint(hub), auth: auth).controlEvents(since: nil)
+        let question = try XCTUnwrap(hub.requests.first)
+        XCTAssertNotNil(question.range(
+            of: "^GET /v1/identity\\?nonce=[0-9a-f]{64} HTTP/1.1\r\n", options: .regularExpression
+        ))
+        XCTAssertTrue(question.contains("Host: 127.0.0.1:\(hub.port)\r\n"), question)
+        for forbidden in ["authorization", "cf-access", "cookie", auth.token] {
+            XCTAssertFalse(question.lowercased().contains(forbidden), question)
+        }
+    }
+
+    /// Following one would let anything here borrow the real hub's answer.
+    func testARedirectedQuestionIsNotFollowed() async throws {
+        let hub = try LocalHub(.hub(token: auth.token))
+        let elsewhere = LocalHub.response(
+            307, "", headers: "Location: http://127.0.0.1:\(hub.port)/v1/identity?nonce=00\r\n"
+        )
+        let impostor = try LocalHub(.raw(elsewhere))
+        await assertRefusedByBoth(endpoint(impostor), .notProven(host: "127.0.0.1"))
+        XCTAssertEqual(impostor.beyondIdentity, [])
+        XCTAssertEqual(hub.requests, [])
+    }
+
+    func testARedirectAfterTheProofIsNotFollowed() async throws {
+        let other = try LocalHub(.raw(""))
+        let hub = try LocalHub(
+            .hub(token: auth.token),
+            answer: LocalHub.response(
+                307, "", headers: "Location: http://127.0.0.1:\(other.port)/v1/history/samples\r\n"
+            )
+        )
+        do {
+            _ = try await HubHistoryClient(endpoint: endpoint(hub), auth: auth)
+                .samples(since: nil, resolution: .native)
+            XCTFail("a redirect was taken for an answer")
+        } catch {
+            XCTAssertEqual(error as? HubHTTPError, .status(307))
+        }
+        XCTAssertEqual(other.requests, [])
+    }
+
+    func testAnImpostorOnARealSocketGetsNothing() async throws {
+        let impostor = try LocalHub(.raw(LocalHub.response(401, "")))
+        await assertRefusedByBoth(endpoint(impostor), .tooOld(host: "127.0.0.1"))
+        XCTAssertEqual(impostor.beyondIdentity, [])
+    }
+
+    private func assertRefusedByBoth(
+        _ endpoint: HubEndpoint, _ expected: HubIdentityError, line: UInt = #line
+    ) async {
+        do {
+            _ = try await HubHistoryClient(endpoint: endpoint, auth: auth)
+                .samples(since: nil, resolution: .native)
+            XCTFail("a request was sent", line: line)
+        } catch {
+            XCTAssertEqual(error as? HubIdentityError, expected, line: line)
+        }
+        do {
+            _ = try await URLSessionHubTransport().open(endpoint, headers: auth.headers(for: .lan))
+            XCTFail("a stream was opened", line: line)
+        } catch {
+            XCTAssertEqual(error as? HubIdentityError, expected, line: line)
+        }
+    }
+
+    /// The network can set a proxy, which must never stand between the check
+    /// and the hub.
+    func testHttpUsesNoProxyAndHttpsKeepsTheSystems() {
+        XCTAssertEqual(HubSession.direct().connectionProxyDictionary?.count, 0)
+        XCTAssertNil(HubSession.standard().connectionProxyDictionary)
+        let sessions = HubSessions()
+        for (url, usesProxy) in [
+            ("http://10.0.0.5:8765/", false), ("ws://10.0.0.5:8765/", false), ("HTTP://10.0.0.5/", false),
+            ("https://hub.example.com/", true), ("wss://hub.example.com/", true),
+        ] {
+            let session = sessions.session(for: URLRequest(url: URL(string: url)!))
+            XCTAssertEqual(session.configuration.connectionProxyDictionary == nil, usesProxy, url)
+        }
+    }
+
+    /// The network an app is told has changed is the one its other clients
+    /// proved the hub on.
+    func testToldOfANetworkChangeTheNextRequestAsksAgain() async throws {
+        XCTAssertTrue(HubProver.shared.isWatchingTheNetwork)
+        let hub = try LocalHub(.hub(token: auth.token))
+        let history = HubHistoryClient(endpoint: endpoint(hub), auth: auth)
+        _ = try await history.samples(since: nil, resolution: .native)
+        let before = hub.requests.count - hub.beyondIdentity.count
+        await HubClient(endpoints: [], auth: auth).networkPathChanged()
+        _ = try await history.samples(since: nil, resolution: .native)
+        XCTAssertGreaterThan(hub.requests.count - hub.beyondIdentity.count, before)
     }
 }

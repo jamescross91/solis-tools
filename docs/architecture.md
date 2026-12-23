@@ -245,11 +245,27 @@ from one to the other.
 ### SolisHubKit
 
 `SolisHubKit/` is a Swift package (macOS 13, iOS 17; Apple system frameworks
-only: Foundation, Network and Security, no third-party dependencies) shared by the menu bar and the iOS app. It holds the stream contract
+only: Foundation, Network, CryptoKit and Security, no third-party dependencies) shared by the menu bar and the iOS app. It holds the stream contract
 types and `StreamDecoder` (moved out of the menu bar's `Models.swift`, with their contract
 tests), the hub message types, `HubClient`, the merged state, endpoint
 resolution (Bonjour then LAN then remote), the history client and Keychain
 storage. See [hub-ios-integration.md](hub-ios-integration.md).
+
+`HubProver` is the only place that decides whether an http address may be sent
+the token. Both URLSession transports send through it, so no client can forget
+to ask. It looks a name up itself, asks each numeric address
+`GET /v1/identity` with a fresh nonce, and sends the request to the numeric
+address that proved itself, because a second lookup could give another. The
+proof is an HMAC, keyed by the token, over the nonce and the address and port
+the hub's own socket accepted on; a device that passes the question on gets an
+answer naming the hub's address and not its own. A pass lasts 10 seconds for
+requests, is never reused for a stream, and ends when the network changes. It
+is judged once more immediately before sending, because an app can be suspended
+in between. Nothing is stored: the nonce is longer than older apps send, and an
+updated hub gives such a nonce no older proof, so an older proof can only come
+from a hub not yet updated. That is accepted for a typed address and refused
+for one found by Bonjour. https is sent without a check, since TLS names the
+host. [SECURITY.md](../SECURITY.md) lists what this does not cover.
 
 ### Two menu-bar sources
 
@@ -258,7 +274,17 @@ child-process code described above, moved rather than rewritten, and is the
 default (Direct mode). `HubSource` wraps the `SolisHubKit` client. Both feed the
 same receive path, so every view is unchanged. A `ConnectionPolicy` decides
 whether a local poller may start: never in Hub mode, and in Direct mode not
-while a hub is advertised until the user has decided.
+while a hub is advertised until the user has decided. A hub that stops being
+advertised frees the launch it was holding, so a hub whose machine is only
+restarting can come back to find the Mac's poller running; the dashboard then
+asks again, but does not stop it.
+
+`HubSource` fills the charts from the hub's history on every connection. After
+the first it asks only for what came after the last sample known to be held
+without a gap, in the hub's own timestamps, and for everything again if the
+hub's ID changes. The public address a hub reports is kept with that hub: a new
+hub ID, or a new token in the form, forgets it, so that one hub's token is never
+sent to another's address.
 
 ## SolisMenuBar
 
@@ -278,8 +304,9 @@ while a hub is advertised until the user has decided.
 | `OctopusLoginRunner.swift` | Drives `octopus-login` the same way for the Octopus sign-in form; see docs/octopus-integration.md |
 
 General chart history is memory-only and downsampled to one point per 30 seconds
-over a 24-hour window — about 2,880 points. Retaining every poll sample for that
-long made the popover slow to open.
+over a 24-hour window, about 2,880 points. Retaining every poll sample for that
+long made the popover slow to open. An emergency takes the place of the ordinary
+point in its 30 seconds, because it can be a single sample.
 
 When dynamic control is enabled, a separate native-resolution ring retains the
 last 30 minutes for the voltage/power control chart. The poller persists
@@ -293,8 +320,11 @@ high- or low-voltage operating band, distinguish signed grid flow from the activ
 actuator limit, and expose exact samples on pointer hover. Activity events carry
 the previous, current and delta limit so the UI can state what changed and why.
 
-Chart preparation runs once per SwiftUI refresh. Lines are uniformly sampled to
-at most 360 visible marks, while ranges and hover lookup retain the full history.
+Chart preparation runs once per SwiftUI refresh. Lines are sampled to about 360
+visible marks, while ranges and hover lookup retain the full history. The
+voltage control charts keep the lowest and highest voltage of each stretch and
+every emergency, which an even sampling would mostly miss; the others are
+sampled evenly.
 Hover dates snap to real samples and only publish state when that sample changes;
 nearest-sample lookup is logarithmic because history remains time ordered.
 

@@ -5,7 +5,7 @@ import XCTest
 @testable import SolisMenuBar
 
 /// Answers every hub with the same settings and records where each request went.
-private final class HubsTransport: HubHTTPTransport, @unchecked Sendable {
+final class HubsTransport: HubHTTPTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var requests: [URLRequest] = []
 
@@ -17,8 +17,16 @@ private final class HubsTransport: HubHTTPTransport, @unchecked Sendable {
         recorded.filter { $0.httpMethod == method }
     }
 
+    /// How long each answer takes.
+    let delay: Duration
+
+    init(delay: Duration = .zero) {
+        self.delay = delay
+    }
+
     func fetch(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         lock.withLock { requests.append(request) }
+        try await Task.sleep(for: delay)
         let response = HTTPURLResponse(
             url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil
         )!
@@ -114,5 +122,88 @@ final class HubControlModelTests: XCTestCase {
         await model.load(from: hub)
         hub.discovered = [DiscoveredHub(name: "Hub", hubID: "id", url: URL(string: "http://10.0.0.5:8765"))]
         XCTAssertTrue(model.isCurrent(for: hub))
+    }
+
+    /// A hub known only by its advertisement has no address until Bonjour has
+    /// found it, which was reported as a failure and never tried again.
+    func testAHubStillBeingLookedForIsReadOnceItsAddressIsKnown() async {
+        let transport = HubsTransport()
+        let model = HubControlModel(transport: transport)
+        let looking = HubAdminTarget(
+            connection: HubConnectionSettings(preferredHubID: "hub-1"), auth: HubAuth(token: "token")
+        )
+        await model.targetChanged(to: looking)
+        XCTAssertEqual(model.loadState, .searching)
+        await model.addressesFound(for: looking)
+        XCTAssertEqual(model.loadState, .searching)
+        XCTAssertEqual(transport.recorded.count, 0)
+
+        let found = target("hub-a.local", token: "token")
+        await model.addressesFound(for: found)
+        XCTAssertEqual(model.loadState, .loaded)
+
+        // Once loaded, an address that moves must not cost an unsaved edit.
+        model.draft.minimumVoltage = 210
+        await model.addressesFound(for: found)
+        XCTAssertEqual(model.draft.minimumVoltage, 210)
+        XCTAssertEqual(transport.recorded.count, 1)
+    }
+
+    /// The view cancels a load when another address turns up, and the form was
+    /// then left "reading" for good, with Reload disabled.
+    func testALoadCancelledByAnotherAddressIsMadeAgain() async {
+        let transport = HubsTransport(delay: .milliseconds(300))
+        let model = HubControlModel(transport: transport)
+        let hub = target("hub-a.local", token: "token")
+        await model.targetChanged(
+            to: HubAdminTarget(
+                connection: HubConnectionSettings(preferredHubID: "hub-1"), auth: HubAuth(token: "token")
+            )
+        )
+        let first = Task { await model.addressesFound(for: hub) }
+        while transport.recorded.isEmpty {
+            await Task.yield()
+        }
+        // One still being answered is left alone.
+        await model.addressesFound(for: hub)
+        XCTAssertEqual(transport.recorded.count, 1)
+        first.cancel()
+        await first.value
+
+        await model.addressesFound(for: hub)
+        XCTAssertEqual(model.loadState, .loaded)
+    }
+
+    func testAFormEmptiedWhileLookingForTheHubSaysWhatIsMissing() async {
+        let model = HubControlModel(transport: HubsTransport())
+        await model.targetChanged(
+            to: HubAdminTarget(
+                connection: HubConnectionSettings(preferredHubID: "hub-1"), auth: HubAuth(token: "token")
+            )
+        )
+        XCTAssertEqual(model.loadState, .searching)
+        await model.targetChanged(to: nil)
+        XCTAssertEqual(model.loadState, .failed("Enter the hub address and token above first."))
+    }
+
+    /// A new EV priority reaches a running poller without a restart, and was
+    /// then reported as having changed nothing.
+    func testAChangeThatNeededNoRestartIsNotCalledNoChange() async {
+        let model = HubControlModel(transport: HubsTransport())
+        let hub = target("hub-a.local", token: "token")
+        await model.load(from: hub)
+        XCTAssertFalse(model.changesOnlyEVPriority)
+        model.draft.evPriority = "ev"
+        XCTAssertTrue(model.changesOnlyEVPriority)
+        await model.apply(for: hub)
+        XCTAssertEqual(model.applyState, .succeeded("Saved. No restart was needed."))
+
+        await model.apply(for: hub)
+        XCTAssertEqual(
+            model.applyState, .succeeded("Saved. The hub was already running these settings.")
+        )
+        model.draft.evPriority = "ev"
+        model.draft.minimumVoltage = 210
+        XCTAssertFalse(model.changesOnlyEVPriority)
     }
 }

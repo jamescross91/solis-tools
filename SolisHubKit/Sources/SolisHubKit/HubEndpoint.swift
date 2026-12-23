@@ -17,9 +17,10 @@ public enum HubEndpointKind: String, Sendable, Equatable, Hashable {
 public struct HubEndpoint: Sendable, Equatable, Hashable, Identifiable {
     public let kind: HubEndpointKind
     public let baseURL: URL
-    /// Found by Bonjour rather than given by the person: anything on the
-    /// network can advertise that, so the hub there must prove it holds the
-    /// token (HubIdentity) before the token is sent to it.
+    /// Found by Bonjour rather than given by the person. Every http address has
+    /// to prove it is the hub before the token is sent to it (HubProver). A
+    /// typed one may do that the way hubs did before version 2 of the proof;
+    /// one that anything on the network could have advertised may not.
     public let requiresProof: Bool
 
     public init(kind: HubEndpointKind, baseURL: URL, requiresProof: Bool = false) {
@@ -71,8 +72,8 @@ public struct HubEndpoint: Sendable, Equatable, Hashable, Identifiable {
 /// forgiving parsing is testable.
 public enum HubURLInput {
     /// A LAN address: "192.168.1.5", "pi.local:8765", "http://pi.local:8765".
-    /// A bare host gets the default port. Plain http is allowed here only;
-    /// the LAN is where the token alone protects the hub.
+    /// A bare host gets the default port. Plain http is allowed here only, and
+    /// the token crosses the network in clear.
     public static func lan(_ text: String) -> URL? {
         guard var components = parse(text, defaultScheme: "http"),
               let scheme = components.scheme
@@ -200,14 +201,17 @@ public enum HubEndpointSelector {
         // A discovered hub is used only when it is the one this client knows,
         // chosen in the UI or learned from the hub on an earlier connection,
         // and even then any host on the network could advertise its ID, so
-        // these endpoints must prove they hold the token before it is sent.
+        // these endpoints have the stricter proof to give. An address the
+        // person typed is a typed one however else it was found: marking it as
+        // found made it a different endpoint, so Bonjour finding a hub already
+        // connected by address dropped it.
         if let preferred = settings.preferredHubID {
             let eligible = discovered
                 .filter { $0.hubID == preferred }
                 .sorted { $0.name < $1.name }
             for hub in eligible {
                 if let url = hub.url {
-                    add(HubEndpoint(kind: .lan, baseURL: url, requiresProof: true))
+                    add(HubEndpoint(kind: .lan, baseURL: url, requiresProof: url != settings.lanURL))
                 }
             }
         }

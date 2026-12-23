@@ -5,12 +5,52 @@ versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+Update the Wattlark hub before the menu bar. A hub without `/v1/identity` is
+no longer sent the token over http, and one found by Bonjour needs the newer
+proof described under Security. An https address works with any hub.
+
+### Security
+
+- The hub's token is sent over plain http only after the hub at that address
+  has proved it is the person's hub. The menu bar used to send it, unasked, to
+  whatever answered at a typed home address, so another network with a device
+  at the same address was given it. The check covers the stream, the history,
+  the hub's settings, both sign-ins and Test connection, and applies to names
+  such as `wattlark.local` too.
+- The proof now names the hub's own address and port. The 0.9.0 notes said a
+  device that merely advertises the hub's ID gets nothing. That was wrong: it
+  could pass the question on to the real hub, return the hub's answer and be
+  sent the token.
+- A hub with the older proof still works at a typed address, where a hostile
+  network that owns the address can still pass the question on. Updating the
+  hub closes that.
+- Over http the token still crosses the home network unencrypted, and so do
+  the Hypervolt password and Octopus key while signing in. SECURITY.md says
+  what the check does not cover.
+- Requests to the hub over http no longer use the system's proxy, which a
+  network can set. Redirects from the hub are refused, as before.
+
+### Changed
+
+- A hub in a container or behind port forwarding, or a reverse proxy, cannot be
+  used by an http address, because it cannot prove that address. Use its https
+  address. http to a public address stops working once the hub is updated.
+- A wrong token for a home address is reported as "The hub at ... does not hold
+  this access token", because the token is no longer sent to find out.
+- SolisHubKit makes the check inside `URLSessionHTTPTransport` and
+  `URLSessionHubTransport`, so an app that uses them needs no change.
+  `HubIdentity.verify` and the `verifyIdentity` parameter of `HubClient.init`
+  are gone. `HubIdentityError.notProven` now carries the host, and the enum has
+  three more cases. `HubHTTPTransport` gains `fetch(_:for:)`, with a default.
+
 ### Added
 
 - `hypervolt_actuator.last_frame_age_s` in the stream says how long ago the
   link to the charger last delivered anything, keepalive replies included.
   Readings may stop while the car is idle, which made `telemetry_age_s` look
   the same for an idle charger and a lost one.
+- `HubProvingTransport` in SolisHubKit puts the same check in front of an app's
+  own transport, so its tests can play an impostor and see what it is sent.
 - `ev-priority battery|ev|balanced` on stdin changes `--ev-priority` on the
   running poller, and `voltage_control.live_settings` says it can. A Wattlark
   hub used to restart the poller for this, and the data logger then refused
@@ -175,6 +215,52 @@ versioning](https://semver.org/spec/v2.0.0.html).
   freshness window. A slow data logger takes 3 to 11 s per poll, so most
   shutdowns found their reading stale, left the reduced ceiling in place and
   were recorded as unclean.
+- The menu bar finds its hub on the LAN again after the hub's machine has
+  restarted. The hub advertises itself before it is listening, and one refused
+  connection stopped the search for its address until the network changed, so
+  the Mac stayed on the remote address or on none. The search is now retried
+  every few seconds.
+- Before starting its own poller, the menu bar looks for a hub on the network
+  for up to 2.5 seconds, not 0.7. The shorter look asked only once, and a lost
+  question or answer let a second controller start.
+- The menu bar no longer drops a good connection to a typed hub address when
+  it also finds that hub by Bonjour.
+- A line on the poller's output that the menu bar cannot read no longer stops
+  every sample after it, and samples that arrive together are all used, in
+  order. Before, the activity log, the Octopus plan or the control settings
+  could be missed until they next changed.
+- The menu bar waits up to 25 seconds, not 15, for its poller to put the
+  inverter's limits back, and says so when one that needed longer has
+  finished. It used to report the restoration as pending for good.
+- A poller newer than the menu bar is reported as one to upgrade for, and the
+  message stays. It showed "Connection degraded" or "Stopped".
+- When its own poller stops, the menu bar says why above the last reading. It
+  said only "Connection failed".
+- The menu bar shows no figures once stopped, where the last ones used to
+  stay as if they were current.
+- Disconnect lasts until you connect again or restart the app; opening the
+  dashboard used to connect by itself. Opening it no longer restarts a poller
+  that is waiting to try again after a crash.
+- Direct-mode settings changed in the menu bar are stored only by **Save and
+  connect**. They used to be stored as they were typed, so an abandoned edit,
+  even turning on dynamic control, took effect at the next launch.
+- Export regulation can always be turned off in the menu bar. After a change
+  of logger address it was locked on, and the poller would not start.
+- After switching to another hub, the menu bar no longer tries the previous
+  hub's public address, which would have been sent the new hub's token.
+- The hub settings form waits for a hub found by Bonjour to give its address
+  and then reads its settings, instead of stopping at "No hub address to
+  test".
+- A change the hub applied without restarting its poller, such as the EV
+  priority, is no longer reported as "already running these settings", and the
+  question before it no longer promises a restart.
+- The menu bar's voltage control charts show every emergency they hold and the
+  lowest and highest voltages. The longer views keep one sample in 30 seconds,
+  and drew only some of those, so a short emergency was usually left out. In
+  Hub mode one from before the app connected can still be missing, because the
+  hub keeps its own day of history the same way.
+- After a dropped connection the menu bar asks the hub only for the history it
+  missed, not for the whole day again (about 3 MB before compression).
 
 ## 0.10.0
 

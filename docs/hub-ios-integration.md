@@ -28,7 +28,8 @@ repository's root `Package.swift` exists for this (SwiftPM only reads a root
 manifest) and builds the same sources as `SolisHubKit/Package.swift`, which the
 menu bar uses by path. Pin to a release tag that includes it. The package
 targets iOS 17 and macOS 13 and uses Apple system frameworks only (Foundation,
-Network and Security), with no third-party dependencies.
+Network, CryptoKit and Security), with no third-party dependencies. CryptoKit is
+used for HMAC-SHA256, to authenticate the hub.
 
 For plain `ws://` on the home network the app's Info.plist needs
 `NSAppTransportSecurity` with `NSAllowsLocalNetworking` set to true, and
@@ -38,9 +39,10 @@ through Cloudflare, so nothing else is relaxed.
 
 ## Connection behaviour the app inherits
 
-- A hub found by Bonjour is used only after the person chooses it (`preferredHubID`),
-  so the token is never sent to whatever happens to advertise `_solis-hub._tcp`.
+- A hub found by Bonjour is used only after the person chooses it (`preferredHubID`).
   A manually typed LAN URL or remote URL needs no choice.
+- Over http nothing carrying the token is sent until the hub at that numeric
+  address has proved it is the person's; see "Proving the hub" below.
 - Endpoints are tried LAN first with a 2 s connect timeout, then the remote URL,
   and the client reconnects LAN-first when the network path changes
   (`HubClient.networkPathChanged()`, driven by `HubEndpointResolver`'s path
@@ -49,6 +51,53 @@ through Cloudflare, so nothing else is relaxed.
   the ceiling, and resets only after a connection stayed up for 10 s, so a hub
   that accepts and immediately closes is not retried in a tight loop.
 - `stop()` finishes a client for good; make a new `HubClient` on foreground.
+
+## Proving the hub
+
+Another network can have a device at the hub's home address, or one that
+advertises the hub. `URLSessionHTTPTransport` and `URLSessionHubTransport`
+therefore ask an http address for a proof (`GET /v1/identity`) before they send
+anything else to it, and send the request to the numeric address that gave it.
+An https address is not asked. An app gets this by using the package's clients
+with their default transports.
+
+- A refusal is a `HubIdentityError`, whose `errorDescription` is written to be
+  shown. `HubClient` reports it as `.disconnected(.unreachable(text))` when no
+  address works. Try the next address after one: away from home it is expected.
+- A hub from before `/v1/identity` is refused. One with the older proof is
+  accepted at a typed address and refused if found by Bonjour, so release a hub
+  update before an app that adopts this.
+- A hub in a container, behind port forwarding or behind a reverse proxy cannot
+  prove an http address. Use its https address. An updated hub does not answer
+  http from a public address either.
+- http never uses the system's proxy.
+- Call `HubClient.networkPathChanged()` when the path changes. It ends earlier
+  checks as well as reconnecting.
+
+For a route this package has no client for, send the request through the same
+transport, with the endpoint it is for:
+
+```swift
+var request = URLRequest(url: endpoint.httpURL(path: "/v1/energy"))
+for (name, value) in auth.headers(for: endpoint.kind) {
+    request.setValue(value, forHTTPHeaderField: name)
+}
+let (data, response) = try await URLSessionHTTPTransport().fetch(request, for: endpoint)
+```
+
+`fetch(_:)` without the endpoint treats the address as typed. Use the form above
+for an endpoint that may have been found by Bonjour. A `HubHTTPTransport` of
+your own that wraps one of these must implement `fetch(_:for:)` too, or the
+endpoint is lost. An http request without a bearer token is refused, because
+there would be nothing to check the proof with. Never send a request to the hub
+through a `URLSession` of your own.
+
+In tests, put `HubProvingTransport(wrapping:addresses:)` around a fake transport
+to run the real check against it, and assert that an impostor was sent only
+`/v1/identity`.
+
+The check does not encrypt anything. [SECURITY.md](../SECURITY.md) lists its
+limits.
 
 ## What the package gives you
 
@@ -61,6 +110,8 @@ through Cloudflare, so nothing else is relaxed.
 | `HubClient` | Connection, bearer and Cloudflare headers, application-level ping and liveness, reconnect with jittered backoff from 1 s to 30 s, attention, and an `AsyncStream<HubEvent>` |
 | `HubEndpointResolver`, `HubEndpointSelector` | Bonjour discovery, LAN first with a 2 s timeout then the remote URL, re-evaluated when the network path changes |
 | `HubHistoryClient`, `HubStatusClient`, `HubConnectionTester` | Typed calls for the history endpoints, `/v1/octopus/dispatches` and `/v1/status`, and a "Test connection" helper that reports which endpoint answered |
+| `URLSessionHTTPTransport`, `URLSessionHubTransport`, `HubIdentityError` | The transports that make an http hub prove itself first, and why one was refused |
+| `HubProvingTransport` | The same check around a transport of your own, for tests |
 | `HubCredentials` | Keychain storage, with an `accessGroup` parameter so a widget can share the credentials later |
 
 `HubEvent` is `connected(endpoint)`, `hello`, `snapshot`, `sample`,

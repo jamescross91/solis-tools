@@ -75,6 +75,67 @@ final class StoredConfigurationTests: XCTestCase {
         XCTAssertEqual(configuration.exportHeadroomKw, 0)
         XCTAssertTrue(configuration.pvEnabled)
     }
+
+    /// The form used to write every edit straight to the preferences, so one
+    /// that was never saved, dynamic control included, took effect at the next
+    /// launch.
+    func testAnEditCountsOnlyOnceItIsSaved() throws {
+        let suite = try defaults(["host": "192.168.1.57"])
+        let before = try XCTUnwrap(MonitorConfiguration.stored(suite))
+        var draft = MonitorConfiguration.form(suite)
+        XCTAssertEqual(draft, before)
+        draft.host = " 192.168.1.58 "
+        draft.dynamicVoltageEnabled = true
+        XCTAssertEqual(MonitorConfiguration.stored(suite), before)
+
+        draft.save(suite)
+        let after = try XCTUnwrap(MonitorConfiguration.stored(suite))
+        XCTAssertEqual(after.host, "192.168.1.58")
+        XCTAssertTrue(after.dynamicVoltageEnabled)
+    }
+
+    /// Every field, each with a value that is neither its default nor
+    /// another's, so that a key left out or crossed with another shows.
+    func testEverySettingIsReadBackAsItWasSaved() throws {
+        let saved = MonitorConfiguration(
+            host: "logger.local", port: 503, slave: 2, interval: 3, slowInterval: 11,
+            idleInterval: 6, inverterMaxKw: 12, gridMaxKw: 24, pvEnabled: true,
+            dynamicVoltageEnabled: true, dynamicImportEnabled: false, dynamicExportEnabled: true,
+            minimumVoltage: 211, maximumVoltage: 251, voltageSafetyMargin: 1.6,
+            voltageDeadband: 0.8, maximumImportKw: 15, importHeadroomKw: 2.5,
+            exportHeadroomKw: 1.5, maximumExportKw: 9, siteExportPermissionKw: 8,
+            increaseStepW: 210, reductionStepW: 510, nearLimitReductionW: 1_010,
+            emergencyReductionW: 2_010, controlSettleTime: 5.5, controlActivationDelay: 6.5,
+            controlDeactivationDelay: 10.5, importActivationKw: 1.2, exportActivationKw: 0.6,
+            minimumWriteInterval: 7, hypervoltEnabled: true, evPriority: "ev",
+            hypervoltCredentialsPath: "/h.json", octopusEnabled: true,
+            octopusCredentialsPath: "/o.json"
+        )
+        let suite = try defaults([:])
+        XCTAssertEqual(MonitorConfiguration.form(suite).host, "")
+        saved.save(suite)
+        XCTAssertEqual(MonitorConfiguration.stored(suite), saved)
+    }
+
+    /// Off was refused once the logger's address changed, while the poller
+    /// refuses to start with it on and no validation record.
+    func testExportRegulationCanAlwaysBeSwitchedOffAndNeverOnWithoutARecord() {
+        for dynamicControl in [true, false] {
+            for validated in [true, false] {
+                XCTAssertTrue(
+                    ExportRegulation.maySwitch(
+                        isOn: true, dynamicControl: dynamicControl, validated: validated
+                    )
+                )
+                XCTAssertEqual(
+                    ExportRegulation.maySwitch(
+                        isOn: false, dynamicControl: dynamicControl, validated: validated
+                    ),
+                    dynamicControl && validated
+                )
+            }
+        }
+    }
 }
 
 final class HistoryBufferTests: XCTestCase {
@@ -84,6 +145,116 @@ final class HistoryBufferTests: XCTestCase {
         XCTAssertEqual(sampled.count, 360)
         XCTAssertEqual(sampled.first, 0)
         XCTAssertEqual(sampled.last, 999)
+    }
+
+    /// A control sample as the hub's history gives it.
+    private func controlPoint(
+        _ offset: TimeInterval, voltage: Double = 240, emergency: Bool = false
+    ) throws -> HistoryPoint {
+        let formatter = ISO8601DateFormatter()
+        let timestamp = formatter.string(from: Date(timeIntervalSince1970: 1_000 + offset))
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let entry = try decoder.decode(
+            HubHistoryEntry.self,
+            from: Data(
+                """
+                {
+                  "timestamp": "\(timestamp)",
+                  "reading": {
+                    "meter_voltage_v": \(voltage), "inverter_temperature_c": 30.0,
+                    "house_load_kw": 1.0, "battery_flow_kw": 0.0, "grid_kw": -1.0
+                  },
+                  "voltage_control": {
+                    "state": "Import regulating", "action": "Holding", "emergency": \(emergency)
+                  }
+                }
+                """.utf8
+            )
+        )
+        return try XCTUnwrap(HistoryPoint(entry: entry))
+    }
+
+    /// One emergency in a day of samples. Every eighth sample was drawn, so
+    /// this one was usually not among them.
+    func testTheControlChartDrawsEveryEmergencyAndExcursion() throws {
+        var points = try (0..<2_880).map { try controlPoint(TimeInterval($0) * 30) }
+        points[1_501] = try controlPoint(1_501 * 30, voltage: 262, emergency: true)
+        points[700] = try controlPoint(700 * 30, voltage: 210)
+        // The emergency need not be where the voltage was highest.
+        points[2_001] = try controlPoint(2_001 * 30, voltage: 241, emergency: true)
+        points[2_002] = try controlPoint(2_002 * 30, voltage: 242)
+        points[2_003] = try controlPoint(2_003 * 30, voltage: 239)
+
+        let drawn = controlChartSamples(points, maximumCount: 360)
+        XCTAssertLessThanOrEqual(drawn.count, 360 + 2)
+        XCTAssertEqual(drawn.first?.date, points.first?.date)
+        XCTAssertEqual(drawn.last?.date, points.last?.date)
+        XCTAssertEqual(drawn.map(\.date), drawn.map(\.date).sorted())
+        XCTAssertEqual(drawn.filter(\.controlEmergency).count, 2)
+        XCTAssertEqual(drawn.compactMap(\.meterVoltageV).max(), 262)
+        XCTAssertEqual(drawn.compactMap(\.meterVoltageV).min(), 210)
+        // A short series is drawn whole.
+        XCTAssertEqual(controlChartSamples(Array(points.prefix(360)), maximumCount: 360).count, 360)
+    }
+
+    func testAnEmergencyBetweenTwoKeptSamplesTakesThePlaceOfTheFirst() throws {
+        var buffer = HistoryBuffer()
+        buffer.append(try controlPoint(0))
+        XCTAssertTrue(buffer.append(try controlPoint(10, voltage: 262, emergency: true)))
+        // One for each interval, as for any other sample.
+        XCTAssertFalse(buffer.append(try controlPoint(20, voltage: 263, emergency: true)))
+        XCTAssertFalse(buffer.append(try controlPoint(35)))
+        XCTAssertTrue(buffer.append(try controlPoint(40)))
+        XCTAssertEqual(buffer.points.map(\.controlEmergency), [true, false])
+        XCTAssertEqual(buffer.points.first?.meterVoltageV, 262)
+    }
+
+    // MARK: What to ask the hub for
+
+    func testAReconnectAsksOnlyForWhatWasMissed() {
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let window: TimeInterval = 24 * 60 * 60
+        var progress = BackfillProgress(window: window)
+        XCTAssertEqual(progress.begin(now: start), start.addingTimeInterval(-window))
+        progress.filled(upTo: start)
+        progress.received(start.addingTimeInterval(600))
+        progress.interrupted()
+        // Two minutes again, for a hub row that was not yet complete.
+        let next = progress.begin(now: start.addingTimeInterval(660))
+        XCTAssertEqual(next, start.addingTimeInterval(480))
+        // Never further back than the chart goes.
+        let later = start.addingTimeInterval(3 * window)
+        XCTAssertEqual(progress.begin(now: later), later.addingTimeInterval(-window))
+
+        // Samples lost in the middle of a connection end what is held there.
+        progress.filled(upTo: later)
+        progress.interrupted()
+        progress.received(later.addingTimeInterval(600))
+        XCTAssertEqual(progress.completeUpTo, later)
+    }
+
+    /// A live sample that arrives when the history did not must not hide the
+    /// gap before it from the next connection.
+    func testAFailedBackfillLeavesTheGapToBeAskedForAgain() {
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        var progress = BackfillProgress(window: 24 * 60 * 60)
+        _ = progress.begin(now: start)
+        progress.filled(upTo: start)
+        progress.interrupted()
+
+        _ = progress.begin(now: start.addingTimeInterval(3_600))
+        progress.received(start.addingTimeInterval(3_605))
+        progress.interrupted()
+        XCTAssertEqual(
+            progress.begin(now: start.addingTimeInterval(3_700)), start.addingTimeInterval(-120)
+        )
+        // An empty answer proves nothing, and another hub starts from nothing.
+        progress.filled(upTo: nil)
+        progress.received(start.addingTimeInterval(3_705))
+        XCTAssertEqual(progress.completeUpTo, start)
+        progress.reset()
+        XCTAssertNil(progress.completeUpTo)
     }
 
     private func reading() throws -> InverterReading {

@@ -207,7 +207,7 @@ private final class StubPresence: HubPresenceWatching, @unchecked Sendable {
 
     func start() {
         // The real resolver publishes an empty state first and completes the
-        // scan about a second later; `scanPending` reproduces that order.
+        // scan a few seconds later; `scanPending` reproduces that order.
         continuation.yield(
             HubNetworkState(
                 discovered: scanPending ? [] : hubs, pathSatisfied: true,
@@ -585,6 +585,11 @@ final class MonitorStoreModeTests: XCTestCase {
         XCTAssertEqual(fixture.store.policy.mode, .hub)
         XCTAssertGreaterThanOrEqual(hub.stopCount, 1)
         XCTAssertEqual(fixture.log.locals.count, 0)
+        // The way to fix it is what stays on screen, not "Stopped".
+        guard case let .failed(message) = fixture.store.state else {
+            return XCTFail("expected the upgrade message, got \(fixture.store.state)")
+        }
+        XCTAssertTrue(message.contains("Upgrade"), message)
 
         fixture.store.startIfConfigured()
         await fixture.store.waitUntilIdle()
@@ -593,7 +598,98 @@ final class MonitorStoreModeTests: XCTestCase {
         XCTAssertEqual(fixture.store.policy.mode, .hub)
     }
 
+    /// Opening the dashboard connects whatever is set up, which made
+    /// Disconnect last only until the popover was next opened.
+    func testDisconnectLastsUntilThePersonConnectsAgain() async throws {
+        for mode in [ConnectionMode.direct, .hub] {
+            let fixture = try makeFixture(mode: mode)
+            func sources() -> Int { fixture.log.locals.count + fixture.log.hubs.count }
+            fixture.store.resumeOnDashboardOpen()
+            await fixture.store.waitUntilIdle()
+            XCTAssertEqual(sources(), 1)
+
+            fixture.store.disconnect()
+            await fixture.store.waitUntilIdle()
+            XCTAssertTrue(fixture.store.isDisconnected)
+            fixture.store.resumeOnDashboardOpen()
+            await fixture.store.waitUntilIdle()
+            XCTAssertEqual(sources(), 1)
+            XCTAssertEqual(fixture.store.state, .stopped)
+
+            fixture.store.startIfConfigured()
+            await fixture.store.waitUntilIdle()
+            XCTAssertFalse(fixture.store.isDisconnected)
+            XCTAssertEqual(sources(), 2)
+        }
+    }
+
+    /// A poller that died is started again by its source, after a wait that
+    /// grows. Opening the popover replaced the source and began that again.
+    func testOpeningTheDashboardLeavesACrashedPollerToItsBackoff() async throws {
+        let fixture = try makeFixture(mode: .direct)
+        fixture.store.startIfConfigured()
+        await fixture.store.waitUntilIdle()
+        let poller = try XCTUnwrap(fixture.log.locals.first)
+        poller.emit(.status(.failed("solis-poll stopped unexpectedly (exit status 1).")))
+        try await settle()
+
+        fixture.store.resumeOnDashboardOpen()
+        await fixture.store.waitUntilIdle()
+        XCTAssertEqual(fixture.log.locals.count, 1)
+        XCTAssertEqual(poller.stopCount, 0)
+    }
+
+    /// The last reading stayed in the menu bar after a stop, looking live.
+    func testTheMenuBarShowsNoReadingOnceStopped() async throws {
+        let fixture = try makeFixture(mode: .direct)
+        fixture.store.startIfConfigured()
+        await fixture.store.waitUntilIdle()
+        let poller = try XCTUnwrap(fixture.log.locals.first)
+        poller.emit(.envelope(try envelope(timestamp: "2026-08-19T16:30:00+01:00")))
+        try await settle()
+        XCTAssertNotNil(fixture.store.menuPresentation.snapshot.reading)
+
+        fixture.store.stop()
+        await fixture.store.waitUntilIdle()
+        XCTAssertNil(fixture.store.menuPresentation.snapshot.reading)
+        // The dashboard keeps it, beside a header that says "Stopped".
+        fixture.store.setDashboardVisible(true)
+        XCTAssertNotNil(fixture.store.latest)
+    }
+
+    /// With a reading on screen the dashboard said only "Connection failed",
+    /// so the message that a newer poller needs a newer app was never seen.
+    func testDirectModeSaysWhyThereAreNoNewReadings() async throws {
+        let fixture = try makeFixture(mode: .direct)
+        fixture.store.startIfConfigured()
+        await fixture.store.waitUntilIdle()
+        let poller = try XCTUnwrap(fixture.log.locals.first)
+        poller.emit(.envelope(try envelope(timestamp: "2026-08-19T16:30:00+01:00")))
+        try await settle()
+        XCTAssertNil(fixture.store.bannerMessage)
+
+        // Everything the poller ever wrote comes with its end.
+        poller.emit(.status(.failed("old\nolder\nTraceback\n\nin main\nOSError: no route")))
+        try await settle()
+        XCTAssertEqual(fixture.store.bannerMessage, "Traceback\nin main\nOSError: no route")
+
+        poller.emit(.unsupportedSchema(3))
+        try await settle()
+        await fixture.store.waitUntilIdle()
+        XCTAssertEqual(fixture.store.bannerMessage?.contains("Upgrade"), true)
+    }
+
     // MARK: Hub discovery in Direct mode
+
+    /// Multicast DNS leaves at least a second between its first two queries,
+    /// so a shorter scan has asked only once. The store waits a little longer
+    /// than the resolver, which is what then decides.
+    func testTheFirstScanAllowsForASecondQuery() {
+        XCTAssertGreaterThan(HubEndpointResolver.initialScanAllowance, 1.5)
+        XCTAssertGreaterThan(
+            MonitorStore.initialScanTimeout, HubEndpointResolver.initialScanAllowance
+        )
+    }
 
     func testHubDisappearingFreesTheHeldLaunch() async throws {
         let fixture = try makeFixture(mode: .direct, advertising: [advertised])

@@ -57,6 +57,10 @@ enum HubSettingsStore {
     ) -> Bool {
         var changed = false
         if !hubID.isEmpty, defaults.string(forKey: preferredKey) != hubID {
+            // Another hub's public address must not be tried with this one's
+            // token. Only a new ID says so: an older hub never sends an
+            // address, which is no reason to forget one.
+            forgetLearnedRemote(defaults)
             defaults.set(hubID, forKey: preferredKey)
             changed = true
         }
@@ -67,8 +71,24 @@ enum HubSettingsStore {
         return changed
     }
 
-    static func learnedRemote(_ defaults: UserDefaults = .standard) -> URL? {
-        HubURLInput.remote(defaults.string(forKey: learnedRemoteKey) ?? "")
+    /// What a hello changes on a connection in progress; as `learn`, which
+    /// changes what is stored.
+    static func learned(
+        _ connection: HubConnectionSettings, hubID: String, publicURL: String?
+    ) -> HubConnectionSettings {
+        var updated = connection
+        if !hubID.isEmpty, hubID != connection.preferredHubID {
+            updated.preferredHubID = hubID
+            updated.learnedRemoteURL = nil
+        }
+        if let url = publicURL.flatMap(HubURLInput.remote) {
+            updated.learnedRemoteURL = url
+        }
+        return updated
+    }
+
+    static func forgetLearnedRemote(_ defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: learnedRemoteKey)
     }
 
     /// Everything a HubSource needs, or nil when an address or the token is
@@ -107,12 +127,20 @@ final class HubSettingsModel: ObservableObject {
 
     private let defaults: UserDefaults
     private let credentials: HubCredentials
+    private let transport: any HubHTTPTransport
+    /// The token stored now, to tell when the form names another hub.
+    private var savedToken: String
     private var resolver: HubEndpointResolver?
     private var discoveryTask: Task<Void, Never>?
 
-    init(defaults: UserDefaults = .standard, credentials: HubCredentials = HubCredentials()) {
+    init(
+        defaults: UserDefaults = .standard,
+        credentials: HubCredentials = HubCredentials(),
+        transport: any HubHTTPTransport = URLSessionHTTPTransport()
+    ) {
         self.defaults = defaults
         self.credentials = credentials
+        self.transport = transport
         let lan = defaults.string(forKey: HubSettingsStore.lanKey) ?? ""
         let legacyRemote = defaults.string(forKey: HubSettingsStore.remoteKey) ?? ""
         if let address = defaults.string(forKey: HubSettingsStore.addressKey) {
@@ -130,6 +158,7 @@ final class HubSettingsModel: ObservableObject {
         preferredHubID = defaults.string(forKey: HubSettingsStore.preferredKey) ?? ""
         let stored = try? credentials.load()
         token = stored?.token ?? ""
+        savedToken = stored?.token ?? ""
         cloudflareID = stored?.cloudflareClientID ?? ""
         cloudflareSecret = stored?.cloudflareClientSecret ?? ""
     }
@@ -146,12 +175,20 @@ final class HubSettingsModel: ObservableObject {
             address: addressText,
             lan: lanText,
             preferredHubID: preferredHubID,
-            learnedRemote: defaults.string(forKey: HubSettingsStore.learnedRemoteKey) ?? ""
+            learnedRemote: namesAnotherHub
+                ? "" : defaults.string(forKey: HubSettingsStore.learnedRemoteKey) ?? ""
         )
     }
 
-    var learnedRemote: URL? {
-        HubSettingsStore.learnedRemote(defaults)
+    /// Whether the form is for another hub than the one the learned public
+    /// address came from. Every hub has its own token, so a new token is the
+    /// sign, as is another hub chosen from the list. A new address is not: the
+    /// same hub may have moved, and its public address is still good. Nor is
+    /// no choice at all, which names no hub.
+    private var namesAnotherHub: Bool {
+        token.trimmingCharacters(in: .whitespacesAndNewlines) != savedToken
+            || (!preferredHubID.isEmpty
+                && preferredHubID != defaults.string(forKey: HubSettingsStore.preferredKey) ?? "")
     }
 
     var addressProblem: String? {
@@ -201,6 +238,10 @@ final class HubSettingsModel: ObservableObject {
     /// whether it worked, so the caller does not connect on a failed save.
     @discardableResult
     func save() -> Bool {
+        if namesAnotherHub {
+            // Learned again on the first connection, if the hub has one.
+            HubSettingsStore.forgetLearnedRemote(defaults)
+        }
         defaults.set(addressText.trimmingCharacters(in: .whitespacesAndNewlines), forKey: HubSettingsStore.addressKey)
         defaults.set(lanText.trimmingCharacters(in: .whitespacesAndNewlines), forKey: HubSettingsStore.lanKey)
         // Folded into the address now; leaving it would bring an old remote
@@ -208,7 +249,9 @@ final class HubSettingsModel: ObservableObject {
         defaults.removeObject(forKey: HubSettingsStore.remoteKey)
         defaults.set(preferredHubID, forKey: HubSettingsStore.preferredKey)
         do {
-            try credentials.save(currentAuth())
+            let auth = currentAuth()
+            savedToken = auth.token
+            try credentials.save(auth)
             saveError = nil
             return true
         } catch {
@@ -250,7 +293,9 @@ final class HubSettingsModel: ObservableObject {
         testState = .running
         Task {
             do {
-                let result = try await HubConnectionTester.test(candidates: candidates, auth: auth)
+                let result = try await HubConnectionTester.test(
+                    candidates: candidates, auth: auth, transport: transport
+                )
                 let status = result.status
                 testState = .succeeded(
                     "Hub \(status.hubVersion) answered on the \(result.endpoint.kind.label) address. "
@@ -325,7 +370,8 @@ struct HubSettingsSection: View {
             Text(
                 "The token and the Cloudflare Access pair are stored in the macOS Keychain, never in "
                     + "preferences or logs. At home the hub is used directly over this network, once "
-                    + "it has proved it holds the token; away, through its public address."
+                    + "it has proved it is yours; away, through its public address. An http address "
+                    + "is not encrypted, so anyone who can listen in on this network can read the token."
             )
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -410,7 +456,7 @@ struct HubSettingsSection: View {
                 }
                 if chosen.isEmpty {
                     // A hub on the network is used only once it is known to be
-                    // this one, and only after it proves it holds the token.
+                    // this one, and only after it proves it.
                     Text("A hub found here is used once you choose it, or connect once with its address.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)

@@ -8,6 +8,7 @@ public enum HubProtocol {
     public static let defaultPort = 8765
     public static let bonjourServiceType = "_solis-hub._tcp"
     public static let streamPath = "/v1/stream"
+    static let identityPath = "/v1/identity"
 }
 
 /// The supervisor states the hub reports for its solis-poll child.

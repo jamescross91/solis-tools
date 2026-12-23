@@ -133,7 +133,6 @@ public actor HubClient {
     private let configuration: HubClientConfiguration
     private let sleep: @Sendable (TimeInterval) async throws -> Void
     private let jitter: @Sendable () -> Double
-    private let verifyIdentity: @Sendable (HubEndpoint, HubAuth, TimeInterval) async throws -> Void
     private let attentionRelay = SerialRelay()
 
     private var endpoints: [HubEndpoint]
@@ -142,6 +141,9 @@ public actor HubClient {
     private var runTask: Task<Void, Never>?
     private var isStopped = false
     private var pauseTask: Task<Void, Never>?
+    /// Set while the hub is being asked to prove itself, before there is a
+    /// socket to close.
+    private var opening: Task<any HubSocket, any Error>?
     private var socket: (any HubSocket)?
     private var connectedEndpoint: HubEndpoint?
     private var lastInbound = Date()
@@ -160,11 +162,7 @@ public actor HubClient {
         sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
             try await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
         },
-        jitter: @escaping @Sendable () -> Double = { Double.random(in: 0..<1) },
-        verifyIdentity: @escaping @Sendable (HubEndpoint, HubAuth, TimeInterval) async throws -> Void = {
-            endpoint, auth, timeout in
-            try await HubIdentity.verify(endpoint, auth: auth, timeout: timeout)
-        }
+        jitter: @escaping @Sendable () -> Double = { Double.random(in: 0..<1) }
     ) {
         var captured: AsyncStream<HubEvent>.Continuation?
         events = AsyncStream<HubEvent> { captured = $0 }
@@ -176,7 +174,6 @@ public actor HubClient {
         self.configuration = configuration
         self.sleep = sleep
         self.jitter = jitter
-        self.verifyIdentity = verifyIdentity
     }
 
     public func start() {
@@ -215,6 +212,7 @@ public actor HubClient {
                 endpointChangeRequested = true
             }
             // Also aborts a handshake that is still in flight to a stale endpoint.
+            opening?.cancel()
             socket?.close()
             pauseTask?.cancel()
         }
@@ -225,11 +223,13 @@ public actor HubClient {
     /// and the backoff starts over, so the LAN is tried first again from
     /// wherever the Mac now is.
     public func networkPathChanged() {
+        HubProver.shared.networkChanged()
         guard runTask != nil else { return }
         backoffResetRequested = true
         if connectedEndpoint != nil {
             endpointChangeRequested = true
         }
+        opening?.cancel()
         socket?.close()
         pauseTask?.cancel()
     }
@@ -251,6 +251,8 @@ public actor HubClient {
         /// How long the connection stayed up after its hello; zero when it
         /// never got that far.
         var connectedFor: TimeInterval = 0
+        /// Something is there, but it did not prove to be the hub.
+        var wasRefused = false
     }
 
     private func run() async {
@@ -299,37 +301,39 @@ public actor HubClient {
             return Outcome(reason: .noEndpoint, completedHandshake: false)
         }
         var failure = HubDisconnectReason.unreachable("no endpoint answered")
+        var refusalReported = false
         for endpoint in candidates {
             if Task.isCancelled || generation != endpointGeneration { break }
             let result = await attempt(endpoint)
             if result.completedHandshake { return result }
+            // Start again from the first address, which may be the best now.
+            if result.reason == .endpointChanged { return result }
             // A definitive failure (a bad token) is more useful to report
-            // than a later endpoint merely being unreachable.
-            if !failure.isDefinitive || result.reason.isDefinitive {
+            // than a later endpoint merely being unreachable, and so is a hub
+            // that was there but could not be trusted.
+            if result.reason.isDefinitive || result.wasRefused || !(failure.isDefinitive || refusalReported) {
                 failure = result.reason
+                refusalReported = result.wasRefused
             }
         }
         return Outcome(reason: failure, completedHandshake: false)
     }
 
     private func attempt(_ endpoint: HubEndpoint) async -> Outcome {
-        if endpoint.requiresProof {
-            do {
-                try await verifyIdentity(endpoint, auth, configuration.connectTimeout(for: endpoint.kind))
-            } catch {
-                // Not definitive: the next address, usually the remote one, is
-                // still worth trying, and the token never went to this one.
-                return Outcome(
-                    reason: .unreachable(HubIdentityError.notProven.localizedDescription),
-                    completedHandshake: false
-                )
-            }
-        }
         let opened: any HubSocket
         do {
-            opened = try await transport.open(endpoint, headers: auth.headers(for: endpoint.kind))
+            opened = try await open(endpoint)
+        } catch is CancellationError {
+            // Stopped, or the addresses or the network changed under it.
+            return Outcome(reason: isStopped ? .stopped : .endpointChanged, completedHandshake: false)
         } catch {
-            return Outcome(reason: Self.reason(for: error), completedHandshake: false)
+            // Not definitive when the hub did not prove itself: the next
+            // address, usually the remote one, is still worth trying, and the
+            // token never went to this one.
+            return Outcome(
+                reason: Self.reason(for: error), completedHandshake: false,
+                wasRefused: error is HubIdentityError
+            )
         }
         socket = opened
         defer {
@@ -397,6 +401,26 @@ public actor HubClient {
             completedHandshake: true,
             connectedFor: Date().timeIntervalSince(connectedAt)
         )
+    }
+
+    /// Opening can take seconds, while a hub proves itself, so it is a task of
+    /// its own that a change of address or network can cancel.
+    private func open(_ endpoint: HubEndpoint) async throws -> any HubSocket {
+        let transport = self.transport
+        let headers = auth.headers(for: endpoint.kind)
+        let task = Task { try await transport.open(endpoint, headers: headers) }
+        opening = task
+        defer { opening = nil }
+        let opened = try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        if task.isCancelled {
+            opened.close()
+            throw CancellationError()
+        }
+        return opened
     }
 
     /// Reads until the socket ends, while checking that it is still alive.

@@ -5,47 +5,14 @@ import SwiftUI
 struct DashboardView: View {
     @ObservedObject var monitor: MonitorStore
 
+    /// The host the app connects to, as saved. The form edits `draft`.
     @AppStorage("host") private var host = ""
-    @AppStorage("port") private var port = 502
-    @AppStorage("slave") private var slave = 1
-    @AppStorage("pollInterval") private var pollInterval = 2.0
-    @AppStorage("slowInterval") private var slowInterval = 10.0
-    @AppStorage("idlePollInterval") private var idlePollInterval = 5.0
-    @AppStorage("inverterMaxKw") private var inverterMaxKw = 10.0
-    @AppStorage("gridMaxKw") private var gridMaxKw = 23.0
     @AppStorage("pvEnabled") private var pvEnabled = false
     @AppStorage("menuBarHouseLoad") private var showHouseLoad = true
     @AppStorage("menuBarBattery") private var showBattery = true
     @AppStorage("menuBarGrid") private var showGrid = true
     @AppStorage("menuBarTemperature") private var showTemperature = false
     @AppStorage("menuBarPV") private var showPV = false
-    @AppStorage("dynamicVoltageEnabled") private var dynamicVoltageEnabled = false
-    @AppStorage("dynamicImportEnabled") private var dynamicImportEnabled = true
-    @AppStorage("dynamicExportEnabled") private var dynamicExportEnabled = false
-    @AppStorage("minimumVoltage") private var minimumVoltage = 215.0
-    @AppStorage("maximumVoltage") private var maximumVoltage = 258.0
-    @AppStorage("voltageSafetyMargin") private var voltageSafetyMargin = 1.5
-    @AppStorage("voltageDeadband") private var voltageDeadband = 0.75
-    @AppStorage("maximumImportKw") private var maximumImportKw = 14.0
-    @AppStorage("importHeadroomKw") private var importHeadroomKw = 2.0
-    @AppStorage("exportHeadroomKw") private var exportHeadroomKw = 1.0
-    @AppStorage("maximumExportKw") private var maximumExportKw = 10.0
-    @AppStorage("siteExportPermissionKw") private var siteExportPermissionKw = 10.0
-    @AppStorage("increaseStepW") private var increaseStepW = 200
-    @AppStorage("reductionStepW") private var reductionStepW = 500
-    @AppStorage("nearLimitReductionW") private var nearLimitReductionW = 1000
-    @AppStorage("emergencyReductionW") private var emergencyReductionW = 2000
-    @AppStorage("controlSettleTime") private var controlSettleTime = 5.0
-    @AppStorage("controlActivationDelay") private var controlActivationDelay = 5.0
-    @AppStorage("controlDeactivationDelay") private var controlDeactivationDelay = 10.0
-    @AppStorage("importActivationKw") private var importActivationKw = 1.0
-    @AppStorage("exportActivationKw") private var exportActivationKw = 0.5
-    @AppStorage("minimumWriteInterval") private var minimumWriteInterval = 5.0
-    @AppStorage("hypervoltEnabled") private var hypervoltEnabled = false
-    @AppStorage("evPriority") private var evPriority = "battery"
-    @AppStorage("hypervoltCredentialsPath") private var hypervoltCredentialsPath = ""
-    @AppStorage("octopusEnabled") private var octopusEnabled = false
-    @AppStorage("octopusCredentialsPath") private var octopusCredentialsPath = ""
 
     @StateObject private var hypervoltLogin = HypervoltLoginRunner()
     @StateObject private var octopusLogin = OctopusLoginRunner()
@@ -53,6 +20,10 @@ struct DashboardView: View {
     @StateObject private var hubControl = HubControlModel()
 
     @State private var showingSettings = false
+    /// The Direct settings in the form. Stored, and so used, only by "Save and
+    /// connect": the next launch reads whatever is stored, so an edit left
+    /// behind must not get that far.
+    @State private var draft = MonitorConfiguration.form()
     /// The mode chosen in the settings form. The active mode only changes when
     /// the person applies it, because changing it stops the current source.
     @State private var pendingMode: ConnectionMode = .direct
@@ -74,11 +45,14 @@ struct DashboardView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     hubDetectedBanners
-                    hubStatusBanner
+                    statusBanner
                     hubSourceWarnings
                     if showingSettings || needsSetup {
                         settings
                     } else if let sample = monitor.latest {
+                        if isDisconnected {
+                            disconnectedNotice
+                        }
                         status(sample)
                         metrics(sample.reading, control: sample.voltageControl)
                         if let schedule = sample.voltageControl?.octopusSchedule {
@@ -119,9 +93,19 @@ struct DashboardView: View {
         })
         .onAppear {
             pendingMode = monitor.policy.mode
-            if !needsSetup, !monitor.isRunning {
-                connect()
+            if !needsSetup {
+                monitor.resumeOnDashboardOpen()
             }
+        }
+        // Closing the settings discards what was not saved, and opening them
+        // starts from what was.
+        .onChange(of: showingSettings) { _ in
+            draft = MonitorConfiguration.form()
+        }
+        // The Hub form saves this one at once; do not put the old value back
+        // when the Direct form is saved after it.
+        .onChange(of: pvEnabled) { shown in
+            draft.pvEnabled = shown
         }
         // "Switch to Hub" from a banner changes the mode while the settings
         // form may be open on the other one.
@@ -141,6 +125,12 @@ struct DashboardView: View {
         activeMode == .hub
     }
 
+    /// Typed, because the views below use it in ternaries.
+    private var isDisconnected: Bool {
+        let disconnected: Bool = monitor.isDisconnected
+        return disconnected
+    }
+
     private var needsSetup: Bool {
         if isHubMode {
             let complete: Bool = hubSettings.isComplete
@@ -157,26 +147,30 @@ struct DashboardView: View {
         let maximumExportKw: Double
     }
 
-    /// Direct mode charts against the settings this Mac passed to its poller.
+    /// Direct mode charts against the settings this Mac passed to its poller,
+    /// or would pass to it before the first start.
     /// In Hub mode those settings are the hub's, so the chart follows what the
     /// hub reports; a field it did not send falls back to the stored value.
     private func chartBounds(for control: VoltageControlDetails) -> ChartBounds {
         guard isHubMode, let configuration = control.configuration else {
+            let active: MonitorConfiguration? = monitor.activeConfiguration
+            let running = active ?? MonitorConfiguration.form()
             return ChartBounds(
-                minimumVoltage: minimumVoltage,
-                maximumVoltage: maximumVoltage,
-                safetyMargin: voltageSafetyMargin,
-                maximumImportKw: maximumImportKw,
-                maximumExportKw: min(maximumExportKw, siteExportPermissionKw)
+                minimumVoltage: running.minimumVoltage,
+                maximumVoltage: running.maximumVoltage,
+                safetyMargin: running.voltageSafetyMargin,
+                maximumImportKw: running.maximumImportKw,
+                maximumExportKw: min(running.maximumExportKw, running.siteExportPermissionKw)
             )
         }
-        let exportKw = (configuration.maximumExportW ?? maximumExportKw * 1_000) / 1_000
-        let permissionKw = (configuration.siteExportPermissionW ?? siteExportPermissionKw * 1_000) / 1_000
+        let stored = MonitorConfiguration.form()
+        let exportKw = (configuration.maximumExportW ?? stored.maximumExportKw * 1_000) / 1_000
+        let permissionKw = (configuration.siteExportPermissionW ?? stored.siteExportPermissionKw * 1_000) / 1_000
         return ChartBounds(
-            minimumVoltage: configuration.minimumVoltageV ?? minimumVoltage,
-            maximumVoltage: configuration.maximumVoltageV ?? maximumVoltage,
-            safetyMargin: configuration.safetyMarginV ?? voltageSafetyMargin,
-            maximumImportKw: (configuration.maximumImportW ?? maximumImportKw * 1_000) / 1_000,
+            minimumVoltage: configuration.minimumVoltageV ?? stored.minimumVoltage,
+            maximumVoltage: configuration.maximumVoltageV ?? stored.maximumVoltage,
+            safetyMargin: configuration.safetyMarginV ?? stored.voltageSafetyMargin,
+            maximumImportKw: (configuration.maximumImportW ?? stored.maximumImportKw * 1_000) / 1_000,
             maximumExportKw: min(exportKw, permissionKw)
         )
     }
@@ -200,7 +194,7 @@ struct DashboardView: View {
                         .font(.subheadline.weight(.semibold))
                     Text(
                         "Only one controller may talk to the inverter. This Mac will not start or "
-                            + "restart its own poller until you choose."
+                            + "restart its own poller until you choose or the hub leaves the network."
                     )
                     .font(.caption)
                     .fixedSize(horizontal: false, vertical: true)
@@ -224,10 +218,11 @@ struct DashboardView: View {
 
     /// Hub mode: unreachable, or reachable with its poller restarting. The
     /// last data stays below with its age; this app never starts its own
-    /// poller to fill the gap.
+    /// poller to fill the gap. Direct mode: why this Mac's poller stopped,
+    /// which the header alone ("Connection failed") does not say.
     @ViewBuilder
-    private var hubStatusBanner: some View {
-        if isHubMode, let message = hubBannerMessage, !showingSettings {
+    private var statusBanner: some View {
+        if let message = monitor.bannerMessage, !showingSettings {
             VStack(alignment: .leading, spacing: 4) {
                 Label(message, systemImage: "wifi.exclamationmark")
                     .font(.caption.weight(.semibold))
@@ -275,16 +270,6 @@ struct DashboardView: View {
             .padding(10)
             .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
         }
-    }
-
-    private var hubBannerMessage: String? {
-        if let detail = monitor.statusDetail {
-            return detail
-        }
-        if case let .failed(message) = monitor.state {
-            return message
-        }
-        return nil
     }
 
     @ViewBuilder
@@ -661,14 +646,28 @@ struct DashboardView: View {
         return summary
     }
 
+    /// Above the last reading, which stays on screen after Disconnect.
+    private var disconnectedNotice: some View {
+        HStack {
+            Label("Disconnected", systemImage: "pause.circle")
+                .font(.caption.weight(.semibold))
+            Spacer()
+            Button("Connect") {
+                connect()
+            }
+        }
+        .padding(10)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
+    }
+
     private var waiting: some View {
         VStack(spacing: 12) {
             PlaceholderView(
-                title: "Connecting",
+                title: isDisconnected ? "Disconnected" : "Connecting",
                 message: waitingMessage,
                 symbol: "network"
             )
-            Button("Retry") {
+            Button(isDisconnected ? "Connect" : "Retry") {
                 connect()
             }
         }
@@ -676,8 +675,13 @@ struct DashboardView: View {
     }
 
     private var waitingMessage: String {
+        // First, because after Disconnect it is that the poller has not
+        // finished putting the inverter's limits back.
         if case let .failed(message) = monitor.state {
             return message
+        }
+        if isDisconnected {
+            return "Nothing is read until you connect again."
         }
         if isHubMode {
             return "Waiting for the first reading from the hub."
@@ -700,6 +704,7 @@ struct DashboardView: View {
             titleVisibility: .visible
         ) {
             Button("The hub service is stopped. Switch to Direct", role: .destructive) {
+                draft.save()
                 monitor.switchToDirect(hubServiceConfirmedStopped: true)
                 showingSettings = false
             }
@@ -755,7 +760,7 @@ struct DashboardView: View {
                 .disabled(!hubSettings.isComplete)
                 if monitor.isRunning {
                     Button("Disconnect") {
-                        monitor.stop()
+                        monitor.disconnect()
                     }
                 }
             }
@@ -798,19 +803,19 @@ struct DashboardView: View {
             Text("Connection")
                 .font(.headline)
             LabeledContent("Logger IP") {
-                TextField("192.168.1.57", text: $host)
+                TextField("192.168.1.57", text: $draft.host)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 190)
             }
             HStack {
                 LabeledContent("Port") {
-                    TextField("502", value: $port, format: .number)
+                    TextField("502", value: $draft.port, format: .number)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 70)
                 }
                 Spacer()
                 LabeledContent("Slave") {
-                    TextField("1", value: $slave, format: .number)
+                    TextField("1", value: $draft.slave, format: .number)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 55)
                 }
@@ -820,103 +825,100 @@ struct DashboardView: View {
             Text("Polling and scale")
                 .font(.headline)
             LabeledContent("Refresh") {
-                TextField("1.0", value: $pollInterval, format: .number)
+                TextField("1.0", value: $draft.interval, format: .number)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 70)
                 Text("seconds").foregroundStyle(.secondary)
             }
             LabeledContent("Status refresh") {
-                TextField("10", value: $slowInterval, format: .number)
+                TextField("10", value: $draft.slowInterval, format: .number)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 70)
                 Text("seconds").foregroundStyle(.secondary)
             }
             LabeledContent("Idle refresh") {
-                TextField("5", value: $idlePollInterval, format: .number)
+                TextField("5", value: $draft.idleInterval, format: .number)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 70)
                 Text("seconds, while closed and idle").foregroundStyle(.secondary)
             }
             LabeledContent("Inverter maximum") {
-                TextField("10", value: $inverterMaxKw, format: .number)
+                TextField("10", value: $draft.inverterMaxKw, format: .number)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 70)
                 Text("kW").foregroundStyle(.secondary)
             }
             LabeledContent("Grid maximum") {
-                TextField("23", value: $gridMaxKw, format: .number)
+                TextField("23", value: $draft.gridMaxKw, format: .number)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 70)
                 Text("kW").foregroundStyle(.secondary)
             }
-            Toggle("Enable PV registers", isOn: $pvEnabled)
+            Toggle("Enable PV registers", isOn: $draft.pvEnabled)
 
             Divider()
             Text("Dynamic grid voltage control")
                 .font(.headline)
-            Toggle("Enable dynamic control", isOn: $dynamicVoltageEnabled)
-            Toggle("Enable import regulation", isOn: $dynamicImportEnabled)
-                .disabled(!dynamicVoltageEnabled)
-            Toggle("Enable export regulation", isOn: $dynamicExportEnabled)
-                .disabled(
-                    !dynamicVoltageEnabled
-                        || !monitor.exportControlValidated(host: host, port: port, slave: slave)
-                )
+            Toggle("Enable dynamic control", isOn: $draft.dynamicVoltageEnabled)
+            Toggle("Enable import regulation", isOn: $draft.dynamicImportEnabled)
+                .disabled(!draft.dynamicVoltageEnabled)
+            Toggle("Enable export regulation", isOn: $draft.dynamicExportEnabled)
+                .disabled(!exportMaySwitch)
             Text(exportValidationMessage)
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Group {
-                numericSetting("Minimum voltage", value: $minimumVoltage, unit: "V")
-                numericSetting("Maximum voltage", value: $maximumVoltage, unit: "V")
-                numericSetting("Maximum import", value: $maximumImportKw, unit: "kW")
-                numericSetting("Import demand headroom", value: $importHeadroomKw, unit: "kW")
-                numericSetting("Maximum export (inverter rating)", value: $maximumExportKw, unit: "kW")
-                numericSetting("Export headroom above real export", value: $exportHeadroomKw, unit: "kW")
-                numericSetting("Site export permission", value: $siteExportPermissionKw, unit: "kW")
+                numericSetting("Minimum voltage", value: $draft.minimumVoltage, unit: "V")
+                numericSetting("Maximum voltage", value: $draft.maximumVoltage, unit: "V")
+                numericSetting("Maximum import", value: $draft.maximumImportKw, unit: "kW")
+                numericSetting("Import demand headroom", value: $draft.importHeadroomKw, unit: "kW")
+                numericSetting("Maximum export (inverter rating)", value: $draft.maximumExportKw, unit: "kW")
+                numericSetting("Export headroom above real export", value: $draft.exportHeadroomKw, unit: "kW")
+                numericSetting("Site export permission", value: $draft.siteExportPermissionKw, unit: "kW")
             }
-            .disabled(!dynamicVoltageEnabled)
+            .disabled(!draft.dynamicVoltageEnabled)
             DisclosureGroup("Advanced control behaviour") {
                 VStack(spacing: 8) {
-                    numericSetting("Safety margin", value: $voltageSafetyMargin, unit: "V")
-                    numericSetting("Deadband", value: $voltageDeadband, unit: "V")
-                    integerSetting("Increase step", value: $increaseStepW, unit: "W")
-                    integerSetting("Reduction step", value: $reductionStepW, unit: "W")
-                    integerSetting("Near-limit reduction", value: $nearLimitReductionW, unit: "W")
-                    integerSetting("Emergency reduction", value: $emergencyReductionW, unit: "W")
-                    numericSetting("Settle time", value: $controlSettleTime, unit: "s")
-                    numericSetting("Activation delay", value: $controlActivationDelay, unit: "s")
-                    numericSetting("Deactivation delay", value: $controlDeactivationDelay, unit: "s")
-                    numericSetting("Import activation", value: $importActivationKw, unit: "kW")
-                    numericSetting("Export activation", value: $exportActivationKw, unit: "kW")
-                    numericSetting("Minimum write interval", value: $minimumWriteInterval, unit: "s")
+                    numericSetting("Safety margin", value: $draft.voltageSafetyMargin, unit: "V")
+                    numericSetting("Deadband", value: $draft.voltageDeadband, unit: "V")
+                    integerSetting("Increase step", value: $draft.increaseStepW, unit: "W")
+                    integerSetting("Reduction step", value: $draft.reductionStepW, unit: "W")
+                    integerSetting("Near-limit reduction", value: $draft.nearLimitReductionW, unit: "W")
+                    integerSetting("Emergency reduction", value: $draft.emergencyReductionW, unit: "W")
+                    numericSetting("Settle time", value: $draft.controlSettleTime, unit: "s")
+                    numericSetting("Activation delay", value: $draft.controlActivationDelay, unit: "s")
+                    numericSetting("Deactivation delay", value: $draft.controlDeactivationDelay, unit: "s")
+                    numericSetting("Import activation", value: $draft.importActivationKw, unit: "kW")
+                    numericSetting("Export activation", value: $draft.exportActivationKw, unit: "kW")
+                    numericSetting("Minimum write interval", value: $draft.minimumWriteInterval, unit: "s")
                 }
                 .padding(.top, 6)
             }
-            .disabled(!dynamicVoltageEnabled)
+            .disabled(!draft.dynamicVoltageEnabled)
 
             Divider()
             Text("Hypervolt EV charger priority")
                 .font(.headline)
-            Toggle("Arbitrate priority with a Hypervolt charger", isOn: $hypervoltEnabled)
-                .disabled(!dynamicVoltageEnabled)
-            Picker("Protect", selection: $evPriority) {
+            Toggle("Arbitrate priority with a Hypervolt charger", isOn: $draft.hypervoltEnabled)
+                .disabled(!draft.dynamicVoltageEnabled)
+            Picker("Protect", selection: $draft.evPriority) {
                 Text("Battery charging").tag("battery")
                 Text("EV charging").tag("ev")
                 Text("Balanced").tag("balanced")
             }
-            .disabled(!dynamicVoltageEnabled || !hypervoltEnabled)
+            .disabled(!draft.dynamicVoltageEnabled || !draft.hypervoltEnabled)
             LabeledContent("Credentials file") {
-                TextField("default: state directory/hypervolt.json", text: $hypervoltCredentialsPath)
+                TextField("default: state directory/hypervolt.json", text: $draft.hypervoltCredentialsPath)
                     .textFieldStyle(.roundedBorder)
             }
-            .disabled(!dynamicVoltageEnabled || !hypervoltEnabled)
+            .disabled(!draft.dynamicVoltageEnabled || !draft.hypervoltEnabled)
             if isHubMode {
                 Text("While a hub is the controller, sign in to Hypervolt on the hub from the Hub settings.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
                 hypervoltSignIn
-                    .disabled(!dynamicVoltageEnabled || !hypervoltEnabled)
+                    .disabled(!draft.dynamicVoltageEnabled || !draft.hypervoltEnabled)
             }
             Text(
                 "Whichever side is not protected is trimmed first to hold voltage, then "
@@ -928,20 +930,20 @@ struct DashboardView: View {
             Divider()
             Text("Intelligent Octopus charge windows")
                 .font(.headline)
-            Toggle("Hold the EV charger's voltage limits during planned charges", isOn: $octopusEnabled)
-                .disabled(!dynamicVoltageEnabled)
+            Toggle("Hold the EV charger's voltage limits during planned charges", isOn: $draft.octopusEnabled)
+                .disabled(!draft.dynamicVoltageEnabled)
             LabeledContent("Credentials file") {
-                TextField("default: state directory/octopus.json", text: $octopusCredentialsPath)
+                TextField("default: state directory/octopus.json", text: $draft.octopusCredentialsPath)
                     .textFieldStyle(.roundedBorder)
             }
-            .disabled(!dynamicVoltageEnabled || !octopusEnabled)
+            .disabled(!draft.dynamicVoltageEnabled || !draft.octopusEnabled)
             if isHubMode {
                 Text("While a hub is the controller, sign in to Octopus on the hub from the Hub settings.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
                 octopusSignIn
-                    .disabled(!dynamicVoltageEnabled || !octopusEnabled)
+                    .disabled(!draft.dynamicVoltageEnabled || !draft.octopusEnabled)
             }
             Text(
                 "From five minutes before each planned charge until it ends, voltage is held inside "
@@ -959,19 +961,20 @@ struct DashboardView: View {
                         // Leaving Hub mode is never automatic.
                         confirmingDirectSwitch = true
                     } else {
+                        draft.save()
                         showingSettings = false
                         connect()
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(
-                    host.trimmingCharacters(in: .whitespaces).isEmpty
-                        || minimumVoltage >= maximumVoltage
-                        || minimumWriteInterval < 5
+                    draft.host.trimmingCharacters(in: .whitespaces).isEmpty
+                        || draft.minimumVoltage >= draft.maximumVoltage
+                        || draft.minimumWriteInterval < 5
                 )
                 if monitor.isRunning {
                     Button("Disconnect") {
-                        monitor.stop()
+                        monitor.disconnect()
                     }
                 }
             }
@@ -982,8 +985,8 @@ struct DashboardView: View {
     }
 
     private var octopusCredentialsResolvedPath: String {
-        octopusCredentialsPath.isEmpty
-            ? MonitorConfiguration.defaultOctopusCredentialsPath : octopusCredentialsPath
+        draft.octopusCredentialsPath.isEmpty
+            ? MonitorConfiguration.defaultOctopusCredentialsPath : draft.octopusCredentialsPath
     }
 
     @ViewBuilder
@@ -1073,8 +1076,8 @@ struct DashboardView: View {
     }
 
     private var hypervoltCredentialsResolvedPath: String {
-        hypervoltCredentialsPath.isEmpty
-            ? MonitorConfiguration.defaultHypervoltCredentialsPath : hypervoltCredentialsPath
+        draft.hypervoltCredentialsPath.isEmpty
+            ? MonitorConfiguration.defaultHypervoltCredentialsPath : draft.hypervoltCredentialsPath
     }
 
     private var hypervoltAccountChargerID: String? {
@@ -1224,9 +1227,28 @@ struct DashboardView: View {
         }
     }
 
+    /// For the address in the form, not the one in use: another inverter's
+    /// record says nothing about this one.
+    private var exportValidated: Bool {
+        monitor.exportControlValidated(host: draft.host, port: draft.port, slave: draft.slave)
+    }
+
+    private var exportMaySwitch: Bool {
+        ExportRegulation.maySwitch(
+            isOn: draft.dynamicExportEnabled,
+            dynamicControl: draft.dynamicVoltageEnabled,
+            validated: exportValidated
+        )
+    }
+
     private var exportValidationMessage: String {
-        if monitor.exportControlValidated(host: host, port: port, slave: slave) {
+        if exportValidated {
             return "Export register 43074 is validated for this inverter."
+        }
+        if draft.dynamicVoltageEnabled, draft.dynamicExportEnabled {
+            return "Export regulation is on, but this inverter's export validation is not confirmed yet. "
+                + "The poller does not start without it. Turning export regulation off is always possible; "
+                + "turning it on again needs the validation."
         }
         return "Enable dynamic control and connect to check this inverter's export validation."
     }
@@ -1255,8 +1277,8 @@ struct DashboardView: View {
             monitor.startHub()
             return
         }
-        // @AppStorage has already written these, so read them back the same way
-        // the launch path does rather than assembling a second copy here.
+        // Read back the same way the launch path does rather than taken from
+        // the form, which may hold edits nobody saved.
         guard let configuration = MonitorConfiguration.stored() else { return }
         monitor.start(configuration: configuration)
     }
@@ -1331,15 +1353,15 @@ private struct VoltageControlChartView: View {
 
     var body: some View {
         let allPoints = points
-        let renderedPoints = chartSamples(allPoints, maximumCount: 360)
+        let renderedPoints = controlChartSamples(allPoints, maximumCount: 360)
         let latestPoint = allPoints.last
         let hoveredVoltagePoint = nearestPoint(in: allPoints, to: hoveredVoltageDate)
         let hoveredPowerPoint = nearestPoint(in: allPoints, to: hoveredPowerDate)
-        let notablePoints = chartSamples(
+        // Every emergency is marked, whatever the number of ordinary changes.
+        let notablePoints = allPoints.filter(\.controlEmergency) + chartSamples(
             allPoints.filter {
-                $0.controlEmergency
-                    || $0.controlAction == "Increasing"
-                    || $0.controlAction == "Reducing"
+                !$0.controlEmergency
+                    && ($0.controlAction == "Increasing" || $0.controlAction == "Reducing")
             },
             maximumCount: 120
         )
@@ -1679,6 +1701,29 @@ func chartSamples<Element>(
     guard maximumCount > 1, values.count > maximumCount else { return values }
     let scale = Double(values.count - 1) / Double(maximumCount - 1)
     return (0..<maximumCount).map { values[Int((Double($0) * scale).rounded())] }
+}
+
+/// The samples a control chart draws. Taking every nth one, as chartSamples
+/// does, misses most of the excursions it is there to show, so each stretch
+/// gives its lowest and its highest voltage, and every emergency is kept.
+func controlChartSamples(_ points: [HistoryPoint], maximumCount: Int) -> [HistoryPoint] {
+    guard maximumCount > 3, points.count > maximumCount else { return points }
+    // Two from each stretch, and the first and last points of the series.
+    let stretches = (maximumCount - 2) / 2
+    var kept = Set([0, points.count - 1])
+    for stretch in 0..<stretches {
+        let range = (stretch * points.count / stretches)..<((stretch + 1) * points.count / stretches)
+        let measured = range.filter { points[$0].meterVoltageV != nil }
+        let voltage = { (index: Int) in points[index].meterVoltageV ?? 0 }
+        if let lowest = measured.min(by: { voltage($0) < voltage($1) }) {
+            kept.insert(lowest)
+        }
+        if let highest = measured.max(by: { voltage($0) < voltage($1) }) {
+            kept.insert(highest)
+        }
+    }
+    return points.indices.filter { kept.contains($0) || points[$0].controlEmergency }
+        .map { points[$0] }
 }
 
 private func nearestSortedPoint<Element>(

@@ -426,4 +426,22 @@ final class StreamContractTests: XCTestCase {
             XCTAssertEqual(version, 3)
         }
     }
+
+    /// A new schema is most often one that renamed or removed something, which
+    /// fails to decode before its version is looked at.
+    func testANewerSchemaThatNoLongerDecodesIsStillNamedAsOne() {
+        let newer = Data(#"{"schema_version": 4, "status": {"renamed": true}}"#.utf8)
+        XCTAssertThrowsError(try StreamDecoder.decode(newer)) { error in
+            guard case StreamError.unsupportedSchema(let version) = error else {
+                return XCTFail("expected StreamError.unsupportedSchema, got \(error)")
+            }
+            XCTAssertEqual(version, 4)
+        }
+        // Without a version, or with a known one, it is only a bad line.
+        for text in ["{}", "not json", #"{"schema_version": 2}"#] {
+            XCTAssertThrowsError(try StreamDecoder.decode(Data(text.utf8))) { error in
+                XCTAssertFalse(error is StreamError, "\(text): \(error)")
+            }
+        }
+    }
 }
