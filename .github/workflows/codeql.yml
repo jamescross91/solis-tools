@@ -37,8 +37,40 @@ jobs:
         with:
           category: /language:python
 
+  changes:
+    name: Detect Swift changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      swift: ${{ steps.detect.outputs.swift }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - name: Detect Swift changes
+        id: detect
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.event.pull_request.base.sha || 'HEAD^' }}
+        run: |
+          if [ "$EVENT" != "pull_request" ] && [ "$EVENT" != "push" ]; then
+            echo "swift=true" >> "$GITHUB_OUTPUT"
+          elif ! git diff --quiet "$BASE_REF" HEAD -- \
+              '*.swift' SolisHubKit/ SolisMenuBar/ .github/workflows/codeql.yml; then
+            echo "swift=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "swift=false" >> "$GITHUB_OUTPUT"
+          fi
+
   swift:
+    # About 15 minutes of a scarce macOS runner, nearly all of it a traced
+    # build. The build cannot be cached, because CodeQL sees only the compiler
+    # calls it watches, so it is skipped when no Swift changed instead. The
+    # weekly run still applies new queries to unchanged code. Requiring this
+    # check would need a gate job, as in ci.yml.
     name: CodeQL (swift)
+    needs: changes
+    if: needs.changes.outputs.swift == 'true'
     runs-on: macos-latest
     timeout-minutes: 30
     permissions:
