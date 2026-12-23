@@ -186,12 +186,20 @@ class DecoderTests(unittest.TestCase):
         # A hub changes --ev-priority without a restart; rubbish is ignored.
         os.write(writer, b"ev-priority sideways\n")
         channel.wait(0.05)
-        self.assertIsNone(channel.ev_priority_request)
+        self.assertEqual(channel.charge_order_requests, [])
         os.write(writer, b"ev-priority ev\n")
         started = time.monotonic()
         channel.wait(5)
         self.assertLess(time.monotonic() - started, 1)
-        self.assertEqual(channel.ev_priority_request, "ev")
+        self.assertEqual(channel.charge_order_requests, ["ev_priority=ev"])
+
+        # Lines wait in turn, and a refusal is for the runtime to log.
+        os.write(writer, b"charge-order battery_first_kw=3 ev_share_percent=50\ncharge-order x\n")
+        channel.wait(5)
+        self.assertEqual(
+            channel.charge_order_requests,
+            ["ev_priority=ev", "battery_first_kw=3 ev_share_percent=50", "x"],
+        )
 
         # EOF means the consumer has gone; keep the last state and just sleep.
         os.close(writer)

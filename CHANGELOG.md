@@ -51,12 +51,66 @@ proof described under Security. An https address works with any hub.
   the same for an idle charger and a lost one.
 - `HubProvingTransport` in SolisHubKit puts the same check in front of an app's
   own transport, so its tests can play an impostor and see what it is sent.
-- `ev-priority battery|ev|balanced` on stdin changes `--ev-priority` on the
-  running poller, and `voltage_control.live_settings` says it can. A Wattlark
+- Who gets the grid power after the house can be set in more detail, each for
+  one `--ev-priority`: `--battery-first-kw` (the battery comes first for up to
+  this much), `--battery-first-until-percent` (the car comes first once the
+  battery reaches this level), `--ev-first-kw` (the car comes first for up to
+  this much) and `--ev-share-percent` (the car's part under `balanced`). All
+  are off by default, and what one charger cannot use goes to the other.
+- `charge-order` on stdin changes any of these and the order itself on the
+  running poller, in one line that is applied whole or not at all.
+  `ev-priority battery|ev|balanced` changes the order alone.
+  `voltage_control.live_settings` lists what can be changed. A Wattlark
   hub used to restart the poller for this, and the data logger then refused
   new connections for minutes, so a change took about five minutes to land.
+- `voltage_control.charge_order` in the stream has the settings and who comes
+  first now. `voltage_control.configuration` is sent again after a live change.
+- The menu bar has "Grid power goes to" in place of "Protect", for a hub and
+  for Direct mode: House, battery, car; House, car, battery; or House, then
+  shared. Each limit has a switch, which brings back its last figure. With the
+  car's share off, sharing works as it did before. The dashboard says who comes
+  first now, such as "car first, battery reached 80%".
+- The menu bar applies a change that the hub's poller can take while it runs at
+  once, and says "Saved. In use now." It warns of a restart only when there will
+  be one.
+- SolisHubKit has the same for an app. `HubControlSettings` gains
+  `batteryFirstKw`, `batteryFirstUntilPercent`, `evFirstKw` and
+  `evSharePercent`, all optional and left out for a hub that does not know them.
+  `HubSettingsState.liveSettings` and `VoltageControlDetails.chargeOrder` are
+  new, and `ChargeOrderSettings` and `ChargeOrderWording` hold the order as a
+  form edits it and the words for it.
 
 ### Changed
+
+- `--ev-priority battery` and `ev` now deliver the order they name. The splitting
+  of voltage cuts has not changed, except that a second cut no longer replaces a
+  lower one that the charger has not confirmed yet; nor has `balanced` without a
+  share. Six corrections:
+  - `battery` takes power back from a car that has left the battery with none,
+    in one command. After a switch from `ev`, or with a car plugged in part way
+    through a charge, the battery could stay at 0 kW for good.
+  - `battery` no longer lets the battery discharge into the car to stay under
+    the import limit. On a small limit a car in second place drops to what the
+    grid can give, as low as 6 A.
+  - `ev` takes power from a charging battery while the voltage is inside its
+    band. It used to wait for a voltage above the band that the controller
+    holds it in, so on a supply that limits the import it never happened.
+  - Spare power reaches the car under both orders. An import limit due to move
+    by less than the register's 100 W step used to keep the car where it was.
+  - `ev` raises the car only on grid power, never by discharging the battery.
+    After a voltage dip the car is back at full current more slowly. A car that
+    starts at a high current still keeps it, as before, and on a small import
+    limit the battery feeds it for the whole session unless `--ev-first-kw` is
+    set.
+  - Commands to the charger are whole amps, sized to the need, where they were
+    fixed steps of less than one. A charger that rounds down could be sent the
+    same command for ever. A command the charger has not confirmed is not sent
+    again for 20 s, nor replaced by a higher one; only a cut for the voltage may
+    follow it sooner.
+- On a weak supply `ev` spends longer at a low voltage than before when the
+  charger's cloud link is down, because the car really is at its maximum then
+  and nothing else can slow it. See "What a lost cloud link means" in
+  `docs/hypervolt-integration.md`.
 
 - Temperature, inverter state and faults come out of the block every poll
   already reads, where they used to cost a request of their own every
@@ -80,6 +134,13 @@ proof described under Security. An https address works with any hub.
 
 ### Fixed
 
+- A number typed in the menu bar's settings is used as it is typed. Clicking
+  Apply or Save and connect straight after typing could send the figure from
+  before. Text that is not a number blocks both and names the field, and a figure
+  in a field that is hidden or greyed no longer does.
+- A kW setting that is infinite, or too large to convert to watts, is
+  refused with the name of its flag. It used to end the program with a traceback,
+  and a Wattlark hub that was sent one closed the connection without an answer.
 - "Too many requests" from Octopus is no longer answered with a new token and the
   same query again, which more than doubled the requests. Only a refused token is
   replaced, at most once per refresh, and a refused token request says that the API

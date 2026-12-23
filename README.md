@@ -363,7 +363,11 @@ changed by capturing its baseline.
 | `--voltage-history-retention-days` | 30 days | Retention for minute aggregates and control events |
 | `--hypervolt-enable` | Off | Enable the Hypervolt EV charger lever; requires `--dynamic-voltage-control` |
 | `--hypervolt-credentials` | `hypervolt.json` in state directory | Refresh-token file written by `hypervolt-login` |
-| `--ev-priority` | `battery` | `battery`, `ev` or `balanced` — which side is cut and restored first; see below |
+| `--ev-priority` | `battery` | `battery`, `ev` or `balanced`: who gets the grid power left after the house; see below |
+| `--battery-first-kw` | 0 (no limit) | With `battery`: the battery comes first for up to this much, 0.5 to 25 kW; the car gets what is above it |
+| `--battery-first-until-percent` | 100 (always) | With `battery`: the car comes first once the battery reaches this level, 10 to 100 |
+| `--ev-first-kw` | 0 (no limit) | With `ev`: the car comes first for up to this much, 1.5 to 25 kW; the battery gets what is above it |
+| `--ev-share-percent` | 0 (half of each change) | With `balanced`: the car's part of the power left after the house, 10 to 90 |
 | `--ev-minimum-voltage` / `--ev-maximum-voltage` | 207 / 253 V | Hypervolt's own trip thresholds, applied while the car is charging or an Octopus charge is planned |
 | `--ev-minimum-current` / `--ev-maximum-current` | 6 / 32 A | Clamp for the commanded charging current |
 | `--ev-stale-age` | 30 s | Telemetry older than this reads as "not charging", never guessed |
@@ -411,22 +415,41 @@ notes are in [docs/hypervolt-integration.md](docs/hypervolt-integration.md).
 
 The Solis import limit caps the whole site's grid import, car included, so
 every reduction or restore the controller decides moves that limit in full.
-`--ev-priority` decides whether the car's current moves with it:
+`--ev-priority` decides who gets the power under it:
 
-- `battery` (default) — a cut lowers the limit and the car's current together,
-  so the home battery keeps charging at full rate; restores raise both.
-- `ev` — a cut lowers the limit and the inverter throttles the battery; the
-  car keeps charging at full rate until the battery alone cannot give back
-  enough.
-- `balanced` — the car's current moves by half of each change, with any
-  amount one side cannot take spilling over to the other.
+- `battery` (default): house, battery, car. The battery takes all it can use
+  and the car gets the rest. With `--battery-first-kw 3` the battery comes
+  first for up to 3 kW only; with `--battery-first-until-percent 80` the car
+  comes first once the battery has reached 80%, until it falls to 75%.
+- `ev`: house, car, battery. The car takes all it can use and the battery gets
+  the rest. With `--ev-first-kw 4` the car comes first for up to 4 kW only.
+- `balanced`: house, then shared. `--ev-share-percent 50` gives the car half of
+  what the house leaves. Without a share the car's current moves by half of
+  each change to the limit instead, whatever proportion that comes to.
 
-Priority only matters while the home battery is charging from the grid too.
-With the battery idle or discharging there is nothing to protect, so a normal
-reduction falls on the Solis import ceiling and the car keeps its current;
-only an emergency may still cut the car. Trimming unused Solis import
-allowance never touches the car, and a car trimmed earlier is stepped back to
-its maximum once the battery stops grid charging and the voltage is clear.
+What one of them cannot use goes to the other. While it is charging the car
+always keeps `--ev-minimum-current`, about 1.4 kW at 6 A, even in second place:
+nothing here pauses a charge.
+
+Under `ev` without `--ev-first-kw` a car that is already at a high current keeps
+it, and the battery covers whatever the import limit does not. That is so when
+the house peaks, and on a small import limit it is so for the whole session: with
+6 kW allowed, 1.3 kW of house and the charger set to 32 A, the battery gives the
+car 2.7 kW throughout. A limit such as `--ev-first-kw 4` prevents it.
+
+A cut to protect the voltage lowers the import limit in full whatever the
+order. Under `battery` the car's current comes down with it so that the battery
+keeps charging; under `ev` the battery gives way first. With the battery idle
+or discharging a normal reduction leaves the car alone and only an emergency
+may still cut it. Trimming unused Solis import allowance never cuts the car.
+
+If the charger's cloud link is down nothing can slow the car. Under `ev` it is
+more often drawing its maximum when that happens, so on a weak supply the
+voltage can stay low for longer than under `battery`.
+
+A Wattlark hub can change all of these on the running poller; see
+[docs/stream-contract.md](docs/stream-contract.md).
+
 The menu-bar app shows the rate the car is drawing in its EV charger card.
 
 Raw-voltage emergency protection, the deadband and the import ceiling all
@@ -516,8 +539,8 @@ always has. Hub mode never starts a local poller, there is no automatic
 fallback from Hub to Direct, and a Direct-mode app that finds a hub on the
 network waits for you to decide. In Hub mode the menu bar edits the hub's
 control settings and signs the hub in to Hypervolt and Octopus; the hub checks
-each change with the poller's own rules and applies it by restarting its
-poller.
+each change with the poller's own rules, hands who gets the grid power to its
+running poller, and restarts the poller for the rest.
 
 Over an http address the menu bar sends the hub's token only after the hub has
 proved it is yours, so the same address on another network is not given it.

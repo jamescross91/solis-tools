@@ -23,7 +23,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,7 +48,9 @@ from octopus_client import (
     OctopusScheduleMonitor,
 )
 from voltage_control import (
+    CHARGE_ORDER_FIELDS,
     EV_PRIORITIES,
+    ChargeSharing,
     ControlAction,
     ControlDecision,
     ControllerJournal,
@@ -57,8 +59,10 @@ from voltage_control import (
     ExportControlValidation,
     GridTelemetrySample,
     JournalError,
+    SharingSample,
     VoltageControlState,
     allocate_import_step,
+    charge_order_values,
     configuration_dict,
     export_validation_path,
 )
@@ -74,9 +78,6 @@ STREAM_SCHEMA_VERSION = 2
 HISTORY_SECONDS = 6 * 60 * 60
 HISTORY_READ_CHUNK = 1 << 20
 HISTORY_READ_LIMIT = 16 << 20
-# Under battery priority, grid import this close to the Solis ceiling means
-# the inverter is charging the battery less to stay under it.
-EV_PINNED_MARGIN_W = 300
 # After an unclean shutdown the import ceiling is held at the old baseline
 # until telemetry has been fresh for this long; it used to be held for the
 # whole run, so the ceiling could never rise above the baseline again.
@@ -1794,6 +1795,18 @@ class VoltageControlRuntime:
         self.client = client
         self.configuration = configuration
         self.hypervolt_actuator = hypervolt_actuator
+        self.sharing = (
+            ChargeSharing(
+                configuration,
+                hypervolt_actuator.minimum_ma / 1000,
+                hypervolt_actuator.maximum_ma / 1000,
+            )
+            if hypervolt_actuator is not None
+            else None
+        )
+        # The car was given another current beside a decision to cut, which the
+        # event log has to show even when the import limit did not move.
+        self.car_cut_unlogged = False
         self.octopus_monitor = octopus_monitor
         self.ev_window_active = False
         self.ev_limits_active = False
@@ -1806,6 +1819,7 @@ class VoltageControlRuntime:
         # The configuration is frozen, and asdict() on it cost more per stream
         # sample than encoding the whole JSON payload did.
         self.configuration_payload = configuration_dict(configuration)
+        self.configuration_unsent = True
         self.controller = DynamicVoltageController(configuration)
         self.import_actuator = ImportLimitActuator(
             client,
@@ -1914,20 +1928,69 @@ class VoltageControlRuntime:
         return self.window_active
 
     def set_ev_priority(self, priority: str) -> bool:
-        """Change --ev-priority on the running poller; True if it changed.
+        return self.set_charge_order({"ev_priority": priority})
+
+    def request_charge_order(self, request: str) -> bool:
+        """Apply the settings of one ``charge-order`` line."""
+        try:
+            changes = parse_charge_order(request)
+        except ValueError as exc:
+            self._refuse_charge_order(exc)
+            return False
+        return self.set_charge_order(changes)
+
+    def set_charge_order(self, changes: Mapping[str, Any]) -> bool:
+        """Change who gets the grid power on the running poller, all of it or
+        none; True if anything changed.
 
         A Wattlark hub used to restart the poller for this, and the data
         logger then refused new connections for minutes, so a change took
         about five minutes to land and left the restart unclean.
+
+        The controller keeps the configuration it started with, so nothing sent
+        here can reach how, or how soon, the voltage is protected.
         """
-        if priority not in EV_PRIORITIES or priority == self.configuration.ev_priority:
+        try:
+            configuration = self.configuration.with_charge_order(changes)
+        except ValueError as exc:
+            self._refuse_charge_order(exc)
             return False
-        self.configuration = replace(self.configuration, ev_priority=priority)
-        self.configuration_payload = configuration_dict(self.configuration)
+        if configuration == self.configuration:
+            return False
+        self.configuration = configuration
+        self.configuration_payload = configuration_dict(configuration)
+        self.configuration_unsent = True
+        if self.sharing is not None:
+            self.sharing.configure(configuration)
+        named = ", ".join(f"{key}={value}" for key, value in changes.items())
         self._event(
-            self.controller.decision, None, None, None, f"EV priority changed to {priority}"
+            self.controller.decision,
+            None,
+            None,
+            None,
+            f"charge order changed ({named}): {configuration.describe_charge_order()}",
         )
         return True
+
+    def _refuse_charge_order(self, reason: Exception) -> None:
+        self._event(
+            self.controller.decision, None, None, None, f"charge order not changed: {reason}"
+        )
+
+    def _note_battery_level(self, percent: int | None, now: float) -> None:
+        if self.sharing is None:
+            return
+        before = self.sharing.first
+        self.sharing.note_level(percent, now)
+        if self.sharing.first == before:
+            return
+        until = self.configuration.battery_first_until_percent
+        message = (
+            f"the battery has reached {until}%: the car comes first"
+            if self.sharing.first == "ev"
+            else f"the battery is below {until}%: the battery comes first"
+        )
+        self._event(self.controller.decision, None, None, None, message)
 
     def _lift_conservative_holds(self, now: float) -> None:
         if not self.conservative_holds or not self._fresh():
@@ -2366,7 +2429,9 @@ class VoltageControlRuntime:
         )
         self.last_meter_monotonic = time.monotonic() - age
         self.cycle_now = now
+        self.car_cut_unlogged = False
         self._lift_conservative_holds(now)
+        self._note_battery_level(reading.state_of_charge, now)
         if age > self.configuration.stale_age_s:
             return self.controller.communication_unavailable()
         if reading.meter_voltage_v is None:
@@ -2452,31 +2517,32 @@ class VoltageControlRuntime:
             (self.import_actuator.baseline_raw or 0) * self.import_actuator.resolution_w,
         )
         decision = self._explain_blocked(decision)
-        # Under battery priority a restore belongs to a grid-charging
-        # battery, never the car. Handing it to the car first, before the
-        # ceiling write that could be suppressed, raised the car by a step on
-        # every cycle while the ceiling stayed put: live, the car climbed from
-        # 16 A to 32 A and the battery fell from 9.4 kW to 3.3 kW.
-        battery_takes_restore = (
-            decision.action == ControlAction.INCREASING
-            and self.configuration.ev_priority == "battery"
-            and reading.battery_status == "Charging"
-        )
-        if (
-            self.hypervolt_actuator is not None
-            and ev_charging
-            and decision.mode == "import"
-            and decision.desired_limit_w is not None
-            and decision.action
-            in (ControlAction.REDUCING, ControlAction.EMERGENCY, ControlAction.INCREASING)
-            and not battery_takes_restore
-        ):
-            battery_charge_w = (
-                round(reading.battery_kw * 1_000) if reading.battery_status == "Charging" else 0
+        if self.hypervolt_actuator is not None and ev_charging:
+            # Raising or trimming the import limit is never by itself a reason to
+            # move the car. Handing it a restore before the ceiling write, which
+            # could be suppressed, raised the car by a step on every cycle while
+            # the ceiling stayed put: live, the car climbed from 16 A to 32 A and
+            # the battery fell from 9.4 kW to 3.3 kW.
+            halves = self.configuration.halves_each_change
+            moves_ceiling = decision.mode == "import" and decision.action in (
+                ControlAction.REDUCING,
+                ControlAction.EMERGENCY,
+                ControlAction.INCREASING,
             )
-            decision = self._allocate_ev_priority(decision, sample, now, battery_charge_w)
-        elif self.hypervolt_actuator is not None and ev_charging:
-            decision = self._balance_ev_current(decision, sample, now)
+            cuts = (
+                moves_ceiling
+                and decision.action != ControlAction.INCREASING
+                and not decision.allowance_trim
+            )
+            if cuts or (halves and moves_ceiling):
+                battery_charge_w = (
+                    round(reading.battery_kw * 1_000) if reading.battery_status == "Charging" else 0
+                )
+                decision = self._allocate_ev_priority(decision, sample, now, battery_charge_w)
+            elif halves:
+                decision = self._return_ev_current(decision, sample, now)
+            else:
+                decision = self._balance_ev_current(decision, reading, sample, now)
         actuator: _LimitActuator | None = None
         if decision.mode == "import":
             actuator = self.import_actuator
@@ -2543,7 +2609,7 @@ class VoltageControlRuntime:
             self._restore_released(decision, sample, now)
 
         signature = (decision.state.value, decision.mode or "", decision.emergency)
-        if changed or signature != self.last_event_signature:
+        if changed or self.car_cut_unlogged or signature != self.last_event_signature:
             self._event(
                 decision,
                 reading.grid_kw,
@@ -2602,8 +2668,8 @@ class VoltageControlRuntime:
         now: float,
         battery_charge_w: int,
     ) -> ControlDecision:
-        """Decide which load inside the site import ceiling absorbs a change
-        to it, per --ev-priority.
+        """Give the car its part of a change to the site import ceiling, per
+        the charge order.
 
         The Solis import register caps the whole site's grid import, the car
         included: the inverter charges the battery with whatever the house
@@ -2619,7 +2685,7 @@ class VoltageControlRuntime:
         without Hypervolt enabled, and voltage protection never depends on
         the cloud link.
         """
-        assert self.hypervolt_actuator is not None
+        assert self.hypervolt_actuator is not None and self.sharing is not None
         ev_ma = self.hypervolt_actuator.commanded_ma
         if ev_ma is None or decision.desired_limit_w is None:
             return decision  # no confirmed Hypervolt state yet; do not guess
@@ -2642,11 +2708,14 @@ class VoltageControlRuntime:
             delta_w = decision.desired_limit_w - self.import_actuator.commanded_w
         if delta_w == 0:
             return decision
-        priority = self.configuration.ev_priority
-        battery_share_w = battery_charge_w
+        voltage_v = sample.raw_voltage_v
+        ev_w = round(ev_ma / 1000 * voltage_v)
+        halves = self.configuration.halves_each_change
+        priority = "balanced" if halves else "ev"
+        battery_floor_w = 0
         if sample.battery_status != "Charging":
-            # Priority settles a contest between two loads charging from the
-            # grid. With the battery idle or discharging there is no contest:
+            # The charge order settles a contest between two loads charging from
+            # the grid. With the battery idle or discharging there is no contest:
             # an ordinary reduction lowers the ceiling alone and the inverter
             # covers it from the battery. Only an emergency may still cut the
             # car, because it is then the one load whose current moves the
@@ -2655,14 +2724,17 @@ class VoltageControlRuntime:
             if decision.action == ControlAction.REDUCING:
                 return decision
             priority = "battery"
-            battery_share_w = 0
-        voltage_v = sample.raw_voltage_v
-        ev_w = round(ev_ma / 1000 * voltage_v)
+            battery_charge_w = 0
+        elif not halves:
+            others_w = -sample.grid_kw * 1_000 - ev_w - battery_charge_w
+            battery_floor_w = self.sharing.cut_floor_w(
+                battery_charge_w, self.import_actuator.commanded_w + delta_w - others_w
+            )
         _, new_ev_w = allocate_import_step(
             delta_w,
-            battery_w=battery_share_w,
-            battery_min_w=0,
-            battery_max_w=max(battery_share_w, self.configuration.maximum_import_w),
+            battery_w=battery_charge_w,
+            battery_min_w=battery_floor_w,
+            battery_max_w=max(battery_charge_w, self.configuration.maximum_import_w),
             ev_w=ev_w,
             ev_min_w=round(self.hypervolt_actuator.minimum_ma / 1000 * voltage_v),
             ev_max_w=round(self.hypervolt_actuator.maximum_ma / 1000 * voltage_v),
@@ -2671,99 +2743,163 @@ class VoltageControlRuntime:
         if new_ev_w == ev_w:
             return decision
         new_ev_ma = round(new_ev_w / voltage_v * 1000)
+        unconfirmed_a = self.sharing.unconfirmed_a(ev_ma / 1000, now)
+        if not halves and unconfirmed_a is not None and unconfirmed_a * 1000 < new_ev_ma:
+            # This cut was worked out from the limit the charger last confirmed.
+            # A lower one is on its way, and must not be replaced by a higher.
+            new_ev_ma = round(unconfirmed_a * 1000)
+            new_ev_w = round(unconfirmed_a * voltage_v)
         try:
-            self.hypervolt_actuator.command_ma(new_ev_ma, now, emergency=emergency)
+            written, _ = self.hypervolt_actuator.command_ma(new_ev_ma, now, emergency=emergency)
         except HypervoltError:
             return decision
         if emergency:
             self.ev_emergency_at = now
+        if written:
+            self.sharing.note_command(now, new_ev_ma / 1000)
+            self.car_cut_unlogged = not halves
         return replace(
             decision,
             reason=f"{decision.reason}; EV current adjusted towards {new_ev_w / 1_000:.2f} kW",
         )
 
     def _balance_ev_current(
+        self,
+        decision: ControlDecision,
+        reading: Reading,
+        sample: GridTelemetrySample,
+        now: float,
+    ) -> ControlDecision:
+        """Move the car's current to the part the charge order gives it, when
+        the voltage does not call for a cut. `ChargeSharing` has the rule."""
+        assert self.hypervolt_actuator is not None and self.sharing is not None
+        c = self.configuration
+        ceiling_w = self.import_actuator.commanded_w
+        if not c.import_enabled and ceiling_w < c.minimum_import_w:
+            # Nothing here ever wrote this, and an inverter may hold 0 there for
+            # no limit. Taken at its word it left no room for a car at all, and
+            # one at its minimum was never raised.
+            ceiling_w = c.maximum_import_w
+        ev_ma = self.hypervolt_actuator.commanded_ma
+        if (
+            ev_ma is None
+            or decision.filtered_voltage_v is None
+            or decision.emergency
+            or decision.action == ControlAction.SUSPENDED
+            or sample.age_s > c.fresh_age_s
+        ):
+            return decision
+        if decision.action == ControlAction.REDUCING:
+            # The demand ceiling is in watts and the register in steps of 100. A
+            # trim that rounds to nothing is decided again on every cycle, and
+            # waiting for it to pass left the car where it was for good.
+            resolution_w = self.import_actuator.resolution_w
+            trimmed_w = round((decision.desired_limit_w or 0) / resolution_w) * resolution_w
+            if not decision.allowance_trim or trimmed_w != ceiling_w:
+                return decision
+        state = self.hypervolt_actuator.client.state
+        commanded_at = self.sharing.commanded_at
+        # Until the charger has had time to follow, what it reports is what the
+        # car drew before the command.
+        measured = state.true_milli_amps is not None and (
+            commanded_at is None or (state.updated_monotonic or 0) >= commanded_at + c.settle_time_s
+        )
+        battery_w = reading.battery_kw * 1_000
+        if reading.battery_status != "Charging":
+            battery_w = -battery_w if reading.battery_status == "Discharging" else 0.0
+        target_v = self.controller.voltage_bounds_v[0] + c.safety_margin_v
+        move = self.sharing.tick(
+            SharingSample(
+                now=now,
+                ceiling_w=ceiling_w,
+                import_w=-sample.grid_kw * 1_000,
+                battery_w=battery_w,
+                voltage_v=sample.raw_voltage_v,
+                filtered_voltage_v=decision.filtered_voltage_v,
+                clear_voltage_v=target_v + c.deadband_v,
+                hold_voltage_v=target_v - c.deadband_v,
+                sensitivity_v_per_kw=self.controller.sensitivity_v_per_kw,
+                limit_a=ev_ma / 1000,
+                draw_a=(state.true_milli_amps or 0) / 1000 if measured else None,
+                settled=now >= self.controller.settle_until,
+            )
+        )
+        if move is None:
+            return decision
+        amps, reason = move
+        if not self._command_car(round(amps * 1000), sample, now):
+            return decision
+        raised = amps * 1000 > ev_ma
+        if raised:
+            self.controller.expect_car_to_rise()
+        message = f"EV current {'raised' if raised else 'lowered'} to {amps:g} A; {reason}"
+        self._event(decision, sample.grid_kw, None, None, message)
+        if decision.mode == "import" and decision.desired_limit_w is not None:
+            # One lever in a cycle, or neither effect could be told from the
+            # other: raising or trimming the import limit waits for the next.
+            # A cut for the voltage never gets this far.
+            return replace(
+                decision,
+                action=ControlAction.HOLDING,
+                desired_limit_w=ceiling_w,
+                reason=f"{decision.reason}; {message}",
+            )
+        return replace(decision, reason=f"{decision.reason}; {message}")
+
+    def _return_ev_current(
         self, decision: ControlDecision, sample: GridTelemetrySample, now: float
     ) -> ControlDecision:
-        """Move the car's current a step between voltage-control actions.
+        """Give a trimmed car its current back under `balanced` without a share.
 
         With the battery not charging from the grid nothing competes for the
-        supply, so a trimmed car steps back towards its maximum while the
-        voltage is clear of the import target; the controller only restores
-        through the Solis ceiling, which stops at measured demand, so a car
-        trimmed earlier used to stay trimmed for the rest of its session.
-
-        Under battery priority with the battery charging from the grid, the
-        inverter keeps the site under the ceiling by charging the battery
-        less, so whatever the car draws at a pinned ceiling comes out of the
-        battery. The car steps down while import sits within
-        EV_PINNED_MARGIN_W of the ceiling, and up only while there is a
-        clear step of headroom left, which means the battery has all it
-        wants. Under EV priority the car steps up to its maximum while the
-        voltage is clear, and the battery gets what is left under the ceiling;
-        nothing did this before, so a car battery priority had trimmed stayed
-        trimmed after a switch to EV priority.
+        supply, so the car steps back towards its maximum while the voltage is
+        clear of the import target. The controller only restores through the
+        Solis ceiling, which stops at measured demand, so a car trimmed earlier
+        used to stay trimmed for the rest of its session.
         """
         assert self.hypervolt_actuator is not None
         c = self.configuration
+        maximum_ma = self.hypervolt_actuator.maximum_ma
         ev_ma = self.hypervolt_actuator.commanded_ma
         filtered = decision.filtered_voltage_v
         if (
-            ev_ma is None
+            sample.battery_status == "Charging"
+            or ev_ma is None
+            or ev_ma >= maximum_ma
             or filtered is None
+            or filtered <= self.controller.voltage_bounds_v[0] + c.safety_margin_v + c.deadband_v
             or decision.emergency
             or decision.action in (ControlAction.REDUCING, ControlAction.SUSPENDED)
             or sample.age_s > c.fresh_age_s
             or now < self.controller.settle_until
         ):
             return decision
-        voltage_clear = (
-            filtered > self.controller.voltage_bounds_v[0] + c.safety_margin_v + c.deadband_v
+        step_ma = round(c.increase_step_w / sample.raw_voltage_v * 1000)
+        target_ma = min(maximum_ma, ev_ma + step_ma)
+        if not self._command_car(target_ma, sample, now):
+            return decision
+        message = (
+            f"EV current restored towards {target_ma / 1000:g} A; "
+            "the battery is not charging from the grid"
         )
-        if sample.battery_status != "Charging":
-            if ev_ma >= self.hypervolt_actuator.maximum_ma or not voltage_clear:
-                return decision
-            step_ma = round(c.increase_step_w / sample.raw_voltage_v * 1000)
-            target_ma = min(self.hypervolt_actuator.maximum_ma, ev_ma + step_ma)
-            reason = "the battery is not charging from the grid"
-        elif c.ev_priority == "battery":
-            headroom_w = self.import_actuator.commanded_w - max(0.0, -sample.grid_kw * 1_000)
-            if headroom_w < EV_PINNED_MARGIN_W and ev_ma > self.hypervolt_actuator.minimum_ma:
-                step_ma = round(c.reduction_step_w / sample.raw_voltage_v * 1000)
-                target_ma = max(self.hypervolt_actuator.minimum_ma, ev_ma - step_ma)
-                reason = "the import ceiling is holding the battery back"
-            elif (
-                headroom_w > c.increase_step_w + EV_PINNED_MARGIN_W
-                and ev_ma < self.hypervolt_actuator.maximum_ma
-                and voltage_clear
-            ):
-                step_ma = round(c.increase_step_w / sample.raw_voltage_v * 1000)
-                target_ma = min(self.hypervolt_actuator.maximum_ma, ev_ma + step_ma)
-                reason = "the battery is charging below the import ceiling"
-            else:
-                return decision
-        elif c.ev_priority == "ev":
-            # The car takes what it can; the inverter charges the battery
-            # with whatever is left under the ceiling.
-            if ev_ma >= self.hypervolt_actuator.maximum_ma or not voltage_clear:
-                return decision
-            step_ma = round(c.increase_step_w / sample.raw_voltage_v * 1000)
-            target_ma = min(self.hypervolt_actuator.maximum_ma, ev_ma + step_ma)
-            reason = "EV priority"
-        else:
-            return decision
-        try:
-            written, _ = self.hypervolt_actuator.command_ma(target_ma, now)
-        except HypervoltError:
-            return decision
-        if not written:
-            return decision
-        battery_w = self.import_actuator.commanded_w
-        self.controller.command_applied("import", battery_w, battery_w, sample.raw_voltage_v, now)
-        verb = "trimmed" if target_ma < ev_ma else "restored"
-        message = f"EV current {verb} towards {target_ma / 1000:g} A; {reason}"
         self._event(decision, sample.grid_kw, None, None, message)
         return replace(decision, reason=f"{decision.reason}; {message}")
+
+    def _command_car(self, milliamps: int, sample: GridTelemetrySample, now: float) -> bool:
+        """Ask for a current between voltage-control actions; True if it was sent.
+        The voltage controller then waits for it to settle like its own."""
+        assert self.hypervolt_actuator is not None and self.sharing is not None
+        try:
+            written, _ = self.hypervolt_actuator.command_ma(milliamps, now)
+        except HypervoltError:
+            return False
+        if written:
+            self.sharing.note_command(now, milliamps / 1000)
+            ceiling_w = self.import_actuator.commanded_w
+            self.controller.command_applied(
+                "import", ceiling_w, ceiling_w, sample.raw_voltage_v, now
+            )
+        return written
 
     def communication_unavailable(self) -> None:
         decision = self.controller.communication_unavailable()
@@ -2788,13 +2924,22 @@ class VoltageControlRuntime:
         self.events.appendleft(event)
         self.events_revision += 1
 
+    def _charge_order_payload(self) -> dict[str, Any] | None:
+        if self.sharing is None:
+            return None
+        first = self.sharing.first
+        return {
+            **self.configuration.charge_order(),
+            # Who comes first now, which a battery level can change.
+            "first": "shared" if first == "balanced" else first,
+        }
+
     def stream_dict(self, now: float) -> dict[str, Any]:
         """One stream sample's control section; call it once per emitted sample.
 
-        The configuration never changes within a run and the event log changes
-        rarely, yet together they were two thirds of every sample the menu-bar
-        app decoded. The configuration goes out with the first sample only and
-        the events only when the log has changed since the last sample.
+        The configuration and the event log change rarely, yet together they
+        were two thirds of every sample the menu-bar app decoded. Each goes out
+        with the first sample and then only when it has changed.
         """
         decision = self.controller.decision
         if self.history_store and now - self.summary_updated_at >= 60:
@@ -2804,8 +2949,9 @@ class VoltageControlRuntime:
             self.summary_updated_at = now
         result = decision.stream_dict()
         first_sample = self.streamed_events_revision is None
-        if first_sample:
+        if self.configuration_unsent:
             result["configuration"] = self.configuration_payload
+            self.configuration_unsent = False
         result.update(
             {
                 "voltage_source": "meter/PCC input register, raw PDU 33251",
@@ -2818,7 +2964,8 @@ class VoltageControlRuntime:
                 "recovery_note": self.recovery_note,
                 "ev_priority": self.configuration.ev_priority if self.hypervolt_actuator else None,
                 # What a consumer may change on stdin without a restart.
-                "live_settings": ["ev_priority"],
+                "live_settings": list(CHARGE_ORDER_FIELDS),
+                "charge_order": self._charge_order_payload(),
                 "ev_charging": (
                     self.hypervolt_actuator.client.state.is_charging(
                         now, self.configuration.ev_stale_age_s
@@ -3645,14 +3792,16 @@ class AttentionChannel:
     once rather than at the end of an idle interval. Without a readable stdin,
     or once it closes, attention is assumed and the cadence never slows.
 
-    A Wattlark hub also writes ``ev-priority battery|ev|balanced`` to change
-    --ev-priority without restarting the poller; the request waits in
-    `ev_priority_request` until the main loop applies it.
+    A Wattlark hub also writes ``charge-order`` and one or more settings, such
+    as ``ev_priority=battery battery_first_kw=3``, to change who gets the grid
+    power without restarting the poller. ``ev-priority battery|ev|balanced`` is
+    the older form, for the order alone. The requests wait in
+    `charge_order_requests` until the main loop applies them in turn.
     """
 
     def __init__(self, stream: IO[str] | None):
         self.attention = True
-        self.ev_priority_request: str | None = None
+        self.charge_order_requests: list[str] = []
         self.descriptor: int | None = None
         self.pending = b""
         if stream is not None:
@@ -3697,7 +3846,10 @@ class AttentionChannel:
                 changed = changed or attention != self.attention
                 self.attention = attention
             elif len(words) == 2 and words[0] == "ev-priority" and words[1] in EV_PRIORITIES:
-                self.ev_priority_request = words[1]
+                self.charge_order_requests.append(f"ev_priority={words[1]}")
+                changed = True
+            elif words and words[0] == "charge-order":
+                self.charge_order_requests.append(" ".join(words[1:]))
                 changed = True
         if len(self.pending) > 4096:
             self.pending = b""
@@ -3731,6 +3883,35 @@ class PollerArgumentError(ValueError):
 class _CheckingParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         raise PollerArgumentError(message)
+
+
+# How each part of the charge order is read, on the command line and on stdin.
+CHARGE_ORDER_TYPES: dict[str, Callable[[str], Any]] = {
+    "ev_priority": str,
+    "battery_first_kw": float,
+    "battery_first_until_percent": int,
+    "ev_first_kw": float,
+    "ev_share_percent": int,
+}
+
+
+def parse_charge_order(request: str) -> dict[str, Any]:
+    """Read ``key=value`` pairs, each key at most once. Ranges are checked by
+    `DynamicVoltageConfiguration.validate`, as they are for the flags."""
+    changes: dict[str, Any] = {}
+    for word in request.split():
+        key, _, value = word.partition("=")
+        if key not in CHARGE_ORDER_TYPES:
+            raise ValueError(f"{key[:40]!r} is not part of the charge order")
+        if key in changes:
+            raise ValueError(f"{key} is given twice")
+        try:
+            changes[key] = CHARGE_ORDER_TYPES[key](value)
+        except ValueError:
+            raise ValueError(f"{key} cannot be {value[:40]!r}") from None
+    if not changes:
+        raise ValueError("no setting is named")
+    return changes
 
 
 def build_parser(
@@ -3851,9 +4032,40 @@ def build_parser(
     )
     parser.add_argument(
         "--ev-priority",
-        choices=("battery", "ev", "balanced"),
+        choices=EV_PRIORITIES,
         default="battery",
-        help="which load is backed off first to protect voltage (default: battery)",
+        help=(
+            "who gets the grid power left after the house: the battery and then the car "
+            "(battery), the car and then the battery (ev), or both (balanced) (default: battery)"
+        ),
+    )
+    parser.add_argument(
+        "--battery-first-kw",
+        type=CHARGE_ORDER_TYPES["battery_first_kw"],
+        default=0.0,
+        help="with --ev-priority battery, the battery comes first for up to this much and the "
+        "car gets what is above it; 0.5 to 25, or 0 for no limit (default: 0)",
+    )
+    parser.add_argument(
+        "--battery-first-until-percent",
+        type=CHARGE_ORDER_TYPES["battery_first_until_percent"],
+        default=100,
+        help="with --ev-priority battery, the car comes first once the battery reaches this "
+        "level, until it falls 5 points below; 10 to 100, 100 for never (default: 100)",
+    )
+    parser.add_argument(
+        "--ev-first-kw",
+        type=CHARGE_ORDER_TYPES["ev_first_kw"],
+        default=0.0,
+        help="with --ev-priority ev, the car comes first for up to this much and the battery "
+        "gets what is above it; 1.5 to 25, or 0 for no limit (default: 0)",
+    )
+    parser.add_argument(
+        "--ev-share-percent",
+        type=CHARGE_ORDER_TYPES["ev_share_percent"],
+        default=0,
+        help="with --ev-priority balanced, the car's part of the power left after the house; "
+        "10 to 90, or 0 to give it half of each change instead (default: 0)",
     )
     parser.add_argument(
         "--ev-minimum-voltage",
@@ -4022,6 +4234,15 @@ def dynamic_configuration(
     *,
     export_control_validated: bool = False,
 ) -> DynamicVoltageConfiguration:
+    def watts(name: str) -> int:
+        try:
+            return round(getattr(args, name) * 1_000)
+        except (ValueError, OverflowError):
+            # Infinity, NaN, or a figure that becomes infinite in watts. A hub
+            # expects a refusal here, and an OverflowError is not one.
+            flag = "--" + name.replace("_", "-")
+            raise ValueError(f"{flag} is not a usable number of kW") from None
+
     return DynamicVoltageConfiguration(
         enabled=args.dynamic_voltage_control,
         import_enabled=args.dynamic_import_control,
@@ -4031,11 +4252,11 @@ def dynamic_configuration(
         maximum_voltage_v=args.maximum_voltage,
         safety_margin_v=args.voltage_safety_margin,
         deadband_v=args.voltage_deadband,
-        maximum_import_w=round(args.maximum_import_kw * 1_000),
-        import_headroom_w=round(args.import_headroom_kw * 1_000),
-        maximum_export_w=round(args.maximum_export_kw * 1_000),
-        export_headroom_w=round(args.export_headroom_kw * 1_000),
-        site_export_permission_w=round(args.site_export_permission_kw * 1_000),
+        maximum_import_w=watts("maximum_import_kw"),
+        import_headroom_w=watts("import_headroom_kw"),
+        maximum_export_w=watts("maximum_export_kw"),
+        export_headroom_w=watts("export_headroom_kw"),
+        site_export_permission_w=watts("site_export_permission_kw"),
         increase_step_w=args.increase_step_w,
         reduction_step_w=args.reduction_step_w,
         near_limit_reduction_w=args.near_limit_reduction_w,
@@ -4043,10 +4264,9 @@ def dynamic_configuration(
         settle_time_s=args.control_settle_time,
         activation_delay_s=args.control_activation_delay,
         deactivation_delay_s=args.control_deactivation_delay,
-        import_activation_w=round(args.import_activation_kw * 1_000),
-        export_activation_w=round(args.export_activation_kw * 1_000),
+        import_activation_w=watts("import_activation_kw"),
+        export_activation_w=watts("export_activation_kw"),
         hypervolt_enabled=args.hypervolt_enable,
-        ev_priority=args.ev_priority,
         ev_minimum_voltage_v=args.ev_minimum_voltage,
         ev_maximum_voltage_v=args.ev_maximum_voltage,
         ev_minimum_current_a=args.ev_minimum_current,
@@ -4054,6 +4274,7 @@ def dynamic_configuration(
         ev_stale_age_s=args.ev_stale_age,
         octopus_enabled=args.octopus_enable,
         octopus_lead_time_s=args.octopus_lead_time,
+        **charge_order_values({key: getattr(args, key) for key in CHARGE_ORDER_FIELDS}),
     )
 
 
@@ -4386,10 +4607,10 @@ def main() -> int:
                     {"interval_s": interval, "idle": idle},
                 )
                 attention.wait(interval)
-                if attention.ev_priority_request is not None:
+                while attention.charge_order_requests:
+                    request = attention.charge_order_requests.pop(0)
                     if voltage_runtime:
-                        voltage_runtime.set_ev_priority(attention.ev_priority_request)
-                    attention.ev_priority_request = None
+                        voltage_runtime.request_charge_order(request)
                 continue
             output = render(
                 last_reading,

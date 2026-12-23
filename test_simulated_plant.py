@@ -119,6 +119,17 @@ class Scenario:
     # Hypervolt's cloud: "up", "hangs" (accepts, never answers), "refuses" or
     # "closes" (straight after the login).
     cloud: Any = lambda t: "up"
+    # The charger takes a new limit this long after it is asked to, and one
+    # that rounds it down to a whole amp shows the rounded one.
+    car_follows_s: float = 0.0
+    car_whole_amps: bool = False
+    # Real cars draw a little more than the charger's limit.
+    car_over_a: float = 0.0
+    # The cloud is connected and has nothing new to say.
+    car_silent: Any = lambda t: False
+    battery_percent: Any = lambda t: 50
+    # (time, line) written to the monitor's stdin.
+    lines: list[tuple[float, str]] = field(default_factory=list)
     # (time, register, raw) set in the Solis app.
     household: list[tuple[float, int, int]] = field(default_factory=list)
     clock_steps: list[tuple[float, float]] = field(default_factory=list)
@@ -140,6 +151,8 @@ class Plant:
         self.car_now_a = 0.0
         # (when, amps) asked of the charger, and when each sign-in began.
         self.car_commands: list[tuple[float, float]] = []
+        # (when it takes effect, amps) of the ones still on their way.
+        self.car_limits_due: list[tuple[float, float]] = []
         self.sign_ins: list[float] = []
         # Sign-ins under way: (when it ends, what runs then).
         self.signing_in: list[tuple[float, Any]] = []
@@ -188,8 +201,11 @@ class Plant:
         s, t = self.scenario, self.clock.now
         while s.clock_steps and t >= s.clock_steps[0][0]:
             self.clock.wall_offset += s.clock_steps.pop(0)[1]
+        self.charger_follows()
         follow = 1 - math.exp(-(t - self.updated_at) / s.lag_s)
-        self.car_now_a += (min(s.car_a(t), self.car_limit_a) - self.car_now_a) * follow
+        self.car_now_a += (
+            min(s.car_a(t), self.car_limit_a + s.car_over_a) - self.car_now_a
+        ) * follow
         house = s.house_kw(t) + self.car_now_a * 0.23
         pv, wanted = s.pv_kw(t), s.charge_kw(t)
         ceiling = self.registers[IMPORT] / 10
@@ -206,6 +222,11 @@ class Plant:
         sent = min(surplus, self.registers[EXPORT] / 10)
         self.sent_kw += (sent - self.sent_kw) * follow if surplus > 0 else sent - self.sent_kw
         return self.sent_kw, s.base_v(t) + s.volts_per_kw * self.sent_kw
+
+    def charger_follows(self) -> None:
+        while self.car_limits_due and self.car_limits_due[0][0] <= self.clock.now:
+            amps = self.car_limits_due.pop(0)[1]
+            self.car_limit_a = math.floor(amps) if self.scenario.car_whole_amps else amps
 
     def household_changes(self) -> None:
         household = self.scenario.household
@@ -287,7 +308,8 @@ def modbus_client(plant: Plant) -> type:
                 plant.clock.now += plant.scenario.reply_s / 2
                 return types.SimpleNamespace(isError=lambda: True, exception_code=3, registers=[])
             grid, volts = plant.advance()
-            bank = {33000: 1, 35000: 0x2010, 33095: 3, 33139: 50}
+            level = plant.scenario.battery_percent(plant.clock.now)
+            bank = {33000: 1, 35000: 0x2010, 33095: 3, 33139: level}
             bank[33073] = bank[33251] = round(volts * 10)
             if (meter_v := plant.scenario.meter_v(plant.clock.now)) is not None:
                 bank[33251] = round(meter_v * 10)
@@ -394,14 +416,18 @@ def charger_client(plant: Plant) -> type:
                 self.close()
                 raise HypervoltProtocolError("closed by the cloud")
             self.heard = True
+            if plant.scenario.car_silent(plant.clock.now):
+                return
+            plant.charger_follows()
             self.state.charging = plant.scenario.car_a(plant.clock.now) > 0
             self.state.max_current_ma = round(plant.car_limit_a * 1000)
             self.state.true_milli_amps = round(plant.car_now_a * 1000)
             self.state.updated_monotonic = plant.clock.monotonic()
 
         def set_max_current_ma(self, milliamps: int) -> None:
-            plant.car_commands.append((plant.clock.now, milliamps / 1000))
-            plant.car_limit_a = milliamps / 1000
+            now, scenario = plant.clock.now, plant.scenario
+            plant.car_commands.append((now, milliamps / 1000))
+            plant.car_limits_due.append((now + scenario.car_follows_s, milliamps / 1000))
 
     return Client
 
@@ -478,6 +504,12 @@ def run_once(plant: Plant, directory: Path, seconds: float, arguments: tuple[str
                 "at": clock.now,
                 "error": error,
                 "state": control["state"],
+                "action": control["action"],
+                "import_kw": -plant.sent_kw,
+                "battery_kw": plant.battery_kw,
+                "car_kw": plant.car_now_a * 0.23,
+                "charge_order": control.get("charge_order"),
+                "configuration": control.get("configuration"),
                 "reason": control["reason"],
                 "events": [event["message"] for event in control.get("recent_events", ())],
                 "failures": health.consecutive_failures,
@@ -492,12 +524,20 @@ def run_once(plant: Plant, directory: Path, seconds: float, arguments: tuple[str
             super().__init__(*arguments)
             runtimes.append(self)
 
+    class Channel(solis_poll.AttentionChannel):
+        def wait(self, seconds: float) -> None:
+            super().wait(seconds)
+            lines = plant.scenario.lines
+            while lines and lines[0][0] <= clock.now:
+                self._consume(lines.pop(0)[1].encode() + b"\n")
+
     handlers = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGHUP)}
     patched = {
         "time": clock,
         "load_modbus_client": lambda: (modbus_client(plant), ModbusException),
         "print_stream_json": collect,
         "VoltageControlRuntime": Runtime,
+        "AttentionChannel": Channel,
         "HypervoltClient": charger_client(plant),
     }
     if hasattr(solis_poll, "HypervoltLink"):
@@ -597,6 +637,16 @@ def check_emergencies(test: unittest.TestCase, plant: Plant, ends: list[float]) 
         )
 
 
+# Values the charge order may have.
+CHARGE_ORDERS: dict[str, tuple[Any, ...]] = {
+    "ev_priority": ("battery", "ev", "balanced"),
+    "battery_first_kw": (0, 1.5, 3, 20),
+    "battery_first_until_percent": (100, 40, 50, 80),
+    "ev_first_kw": (0, 1.5, 4, 25),
+    "ev_share_percent": (0, 20, 50, 90),
+}
+
+
 def scenario_from(seed: int) -> tuple[Scenario, random.Random]:
     rng = random.Random(seed)
     importing = rng.random() < 0.6
@@ -653,6 +703,16 @@ def run_seed(test: unittest.TestCase, seed: int, directory: Path) -> int:
         scenario.cloud = lambda t: kind if fails < t < fails + lasts else "up"
         priority = car.choice(["battery", "ev", "balanced"])
         arguments += ("--hypervolt-enable", "--ev-priority", priority)
+        # And others for the charge order, which changes at any moment.
+        order = random.Random(f"order {seed}")
+        for key in CHARGE_ORDERS:
+            if order.random() < 0.5:
+                arguments += ("--" + key.replace("_", "-"), str(order.choice(CHARGE_ORDERS[key])))
+        at = 0.0
+        while (at := at + order.expovariate(1 / 90)) < 1_500:
+            keys = order.sample(sorted(CHARGE_ORDERS), order.randint(1, 5))
+            pairs = " ".join(f"{key}={order.choice(CHARGE_ORDERS[key])}" for key in keys)
+            scenario.lines.append((at, f"charge-order {pairs}"))
     memory = random.Random(f"logger {seed}")
     if memory.random() < 0.25:
         plant.shows_after_s = memory.uniform(0.5, 4)

@@ -255,7 +255,7 @@ final class PollerProcessSource: TelemetrySource {
         self.streamProcessor = streamProcessor
         self.chunkInput?.finish()
         process.executableURL = URL(fileURLWithPath: path)
-        process.arguments = arguments(for: configuration)
+        process.arguments = Self.arguments(for: configuration)
         process.standardInput = input
         process.standardOutput = output
         process.standardError = errors
@@ -322,7 +322,7 @@ final class PollerProcessSource: TelemetrySource {
         }
     }
 
-    private func arguments(for configuration: MonitorConfiguration) -> [String] {
+    static func arguments(for configuration: MonitorConfiguration) -> [String] {
         var result = [
             "--host", configuration.host,
             "--port", String(configuration.port),
@@ -373,6 +373,7 @@ final class PollerProcessSource: TelemetrySource {
             }
             if configuration.hypervoltEnabled {
                 result.append(contentsOf: ["--hypervolt-enable", "--ev-priority", configuration.evPriority])
+                result.append(contentsOf: chargeOrderRefinements(configuration))
                 if !configuration.hypervoltCredentialsPath.isEmpty {
                     result.append(contentsOf: [
                         "--hypervolt-credentials", configuration.hypervoltCredentialsPath,
@@ -387,6 +388,27 @@ final class PollerProcessSource: TelemetrySource {
                     ])
                 }
             }
+        }
+        return result
+    }
+
+    /// Only what is set: a solis-poll older than this app refuses a flag it
+    /// does not know, and would then not start at all.
+    private static func chargeOrderRefinements(_ configuration: MonitorConfiguration) -> [String] {
+        var result: [String] = []
+        if configuration.batteryFirstKw != ChargeOrderSettings.noLimitKw {
+            result.append(contentsOf: ["--battery-first-kw", String(configuration.batteryFirstKw)])
+        }
+        if configuration.batteryFirstUntilPercent != ChargeOrderSettings.alwaysPercent {
+            result.append(contentsOf: [
+                "--battery-first-until-percent", String(configuration.batteryFirstUntilPercent),
+            ])
+        }
+        if configuration.evFirstKw != ChargeOrderSettings.noLimitKw {
+            result.append(contentsOf: ["--ev-first-kw", String(configuration.evFirstKw)])
+        }
+        if configuration.evSharePercent != ChargeOrderSettings.noSharePercent {
+            result.append(contentsOf: ["--ev-share-percent", String(configuration.evSharePercent)])
         }
         return result
     }

@@ -136,13 +136,22 @@ combined allowance and the only lever that changes total site demand. The
 car's current decides how that allowance is shared.
 
 The controller's change to the ceiling is therefore always applied in full.
-`--ev-priority` only decides whether the car's share moves with it, one of:
+`--ev-priority` is the order in which the power left after the house is given
+out. The first charger gets everything it can use, the second what is left
+under the ceiling, and what either cannot use goes to the other. Each order
+has its own optional refinements:
 
-| Priority | Behaviour |
-| --- | --- |
-| `battery` (default) | The car is the flexible share. A cut lowers the ceiling and the car's current together, so the battery keeps charging at the same rate. A restore raises the ceiling alone while the battery is charging from the grid, and the car only gets headroom the battery leaves (see below). |
-| `ev` | The battery is the flexible share. A cut lowers the ceiling and the inverter throttles the battery; the car is only cut once the battery's measured charging power is used up. Between actions a trimmed car steps back up to its maximum while the voltage is clear, even with the battery charging. |
-| `balanced` | The change to the car's share is half of the ceiling change, with any amount one side cannot absorb spilling over to the other. |
+| `--ev-priority` | Order | Refinements |
+| --- | --- | --- |
+| `battery` (default) | House, battery, car | `--battery-first-kw`: the battery comes first for up to this much, and the car gets what is above it. `--battery-first-until-percent`: at this level the car comes first, without a limit; the battery comes first again 5 points lower |
+| `ev` | House, car, battery | `--ev-first-kw`: the car comes first for up to this much, and the battery gets what is above it |
+| `balanced` | House, then shared | `--ev-share-percent`: the car's part of the power left after the house. At 0 there is no share: the car moves by half of each change to the ceiling, with any amount one side cannot absorb spilling over to the other, and nothing holds the result to a proportion |
+
+A refinement that belongs to another order is kept and ignored, so switching
+the order and back restores it. A limit above the ceiling means all of it. A
+charging car always keeps `--ev-minimum-current`, about 1.4 kW at 6 A, even in
+second place; if the ceiling leaves less than that after the house, the battery
+covers the gap. Nothing here starts or stops a charge.
 
 An earlier version treated the ceiling as a battery-only limit next to the car.
 Cutting the car then left the ceiling alone, the battery took the freed import
@@ -152,22 +161,26 @@ until it sat at its minimum under an unused ceiling.
 `voltage_control.allocate_import_step` is the pure function that splits a
 ceiling change (`delta_w`, negative to cut, positive to restore) between the
 battery's share, its measured charging power, and the car's, within each
-side's bounds. It is symmetric: one function handles cuts and restores for
-every priority. Under `battery` priority with the battery charging from the
-grid, though, a restore never reaches it: it goes to the ceiling, and so to
-the battery. Handing it to the car first, before the ceiling write that can
-be suppressed, raised the car a step on every cycle while the ceiling stayed
-put. On a live site the car climbed from 16 A to 32 A and the battery fell
-from 9.4 kW to 3.3 kW.
+side's bounds. A cut goes through it under every order: `ChargeSharing` turns
+the order into the part of the battery's charging power that the cut may not
+take while the car has any to give, which is all of it under `battery` and
+none under `ev`. A restore reaches it only under `balanced` without a share.
+Under every other setting a restore goes to the ceiling alone, and the car is
+raised separately, into room that has been measured.
 
-Priority only settles a contest between two loads charging from the grid.
-While the battery is idle or discharging there is nothing to protect, so:
+Handing a restore to the car first, before the ceiling write that can be
+suppressed, raised the car a step on every cycle while the ceiling stayed put.
+On a live site the car climbed from 16 A to 32 A and the battery fell from
+9.4 kW to 3.3 kW.
+
+In a cut, the order only settles a contest between two loads charging from the
+grid. While the battery is idle or discharging there is nothing to protect, so:
 
 - a normal reduction falls on the Solis import ceiling alone, exactly as it
   would without Hypervolt, and the car keeps its current;
 - an emergency still cuts the car first, because it is then the one load whose
   current moves the voltage;
-- a restore goes back to the car first.
+- under `balanced` without a share, a restore goes back to the car first.
 
 In an emergency the car's share is worked out from the 2 kW the emergency calls
 for (`--emergency-reduction-w`), not from the change to the ceiling. The two
@@ -180,41 +193,123 @@ ceiling at its floor leaves the car alone.
 
 Trimming unused Solis import allowance down to measured demand
 (`ControlDecision.allowance_trim`) is bookkeeping for the Solis register, not a
-response to voltage, and never touches the car under any priority. Before
+response to voltage, and never cuts the car under any order. Before
 this, battery priority handed both kinds of reduction to the car, trimming it
 while the battery was discharging.
 
 Between voltage-control actions `VoltageControlRuntime._balance_ev_current`
-moves the car one step per write-rate interval, once telemetry is fresh and the
-previous change has settled, and logs each step:
+moves the car to the part the order gives it. The rule is
+`voltage_control.ChargeSharing`, which reads measurements and writes nothing.
+It works out what the house uses (import, less the car's draw, less the
+battery), what is left under the ceiling, and the battery's part of that. While
+import is well below the ceiling, what the battery takes is what it wants; that
+is remembered for when the ceiling holds it back.
 
-- With the battery not grid charging, a car trimmed earlier steps back up by
-  `--increase-step-w` while the filtered voltage is clear of the import
-  target. The controller only restores through the Solis ceiling, which stops
-  at measured demand, so without this a trimmed car stayed trimmed for the
-  rest of its session.
-- Under `battery` priority with the battery grid charging, grid import within
-  300 W of the ceiling means the inverter is charging the battery less to
-  stay under it, so the car steps down by `--reduction-step-w`, no lower than
-  its minimum. With more than a step plus 300 W of headroom the battery has
-  all it wants, and the car steps up while the voltage is clear.
-- Under `ev` priority the car steps up to its maximum while the voltage is
-  clear, whatever the battery is doing. Nothing did this before, so a car that
-  battery priority had trimmed stayed trimmed after a switch to `ev`.
+- **Down** is one command, straight to the target, once the car has been over
+  it for a settle time. A battery that the car has left with nothing is given
+  its power back this way too. A car in first place is not lowered here, unless
+  it is over its `--ev-first-kw`: the battery covers whatever the ceiling does
+  not. See "A car in first place on a small ceiling" below.
+- **Up** waits two settle times, and the house load that counts is the highest
+  of the last two minutes (under `ev`, of the wait), so a kettle does not send
+  the car up and down. With the voltage clear of the import target a raise is
+  at most 2 kW, and less if the measured voltage response calls for it: the
+  inverter takes seconds to give way, and the site would go over its limit
+  meanwhile. The voltage that counts is the lower of the filtered one and the
+  last reading, because the filter takes about ten seconds to show a sag, and a
+  raise into one turned it into an emergency. Inside the band that the
+  controller holds the voltage in, a raise is at most 500 W, and only against a
+  battery measured above its part. Below the band nothing is raised. A raise
+  never relies on discharging the battery.
+- Commands are whole amps, because a charger that rounds down would never show
+  a smaller step. The write interval applies, and the ceiling is left alone for
+  that cycle, so that the two effects can be told apart.
+- After a command, a cut for the voltage included, nothing more is asked here
+  until the charger reports the new limit and the car draws it, or 20 s have
+  passed. Until then the limit it reports is the old one. A cut for the voltage
+  does not wait. It is worked out from the reported limit, so within those 20 s
+  it asks for the lower of its own result and the command still on its way.
+- An emergency, a voltage reduction, a trim that moves the register, stale
+  telemetry or an unknown current limit means no move.
+- Once settled, a quiet house needs no commands at all.
 
-A Wattlark hub changes `--ev-priority` on the running poller by writing
-`ev-priority <value>` to its stdin (see `docs/stream-contract.md`). It used to
-restart the poller, and the data logger then refused new connections for
-minutes.
+`--ev-priority balanced` without a share takes none of this. It behaves as it
+always has: between actions `_return_ev_current` steps a trimmed car back up by
+`--increase-step-w`, and only while the battery is not charging from the grid
+and the voltage is clear.
+
+The battery's level hands the order over only after it has read past the mark
+for a minute, because a level can read 0% for half a minute. A missing level
+leaves whoever is first where they are, and until one has been read the battery
+is first.
+
+With the voltage holding the ceiling and `--minimum-write-interval 60`, going
+from battery first to car first takes about eleven minutes on the simulated
+plant, at 500 W a command. After a start, or a gap of over 30 s, `battery`
+drops the car to its minimum if the ceiling is binding, until it has seen what
+the battery wants.
+
+### A car in first place on a small ceiling
+
+Under `ev` the car is raised only onto grid power, but without `--ev-first-kw`
+it is never lowered to make room. A car that starts at a high limit keeps it,
+and if the house and the car together need more than the ceiling, **the battery
+discharges into the car for the whole session**, not only while the house peaks.
+In simulation, with a 6 kW ceiling, 1.3 kW of house and a charger already set to
+32 A, the car takes 7.4 kW and the battery gives 2.7 kW throughout. The same car
+starting at 6 A is raised only to what the grid can give, and the battery gives
+nothing. So the result depends on where the charger's limit was when the charge
+began. Keeping a high limit is how `ev` has always behaved; it used to raise the
+other car to the same 7.4 kW as well. To keep the battery out of it, set
+`--ev-first-kw` below what the ceiling leaves after the house, or lower
+`--ev-maximum-current`.
+A car that comes first because the battery has reached its level
+(`--battery-first-until-percent`) is lowered to what the grid can give.
+
+### Without import control
+
+The order runs with `--no-dynamic-import-control` too, against whatever limit
+the register holds. A register below the 1 kW floor is then not taken as a
+limit: `--maximum-import-kw` is used instead. This program did not write it, and
+an inverter may hold 0 there for no limit at all; taken at its word it left no
+room for a car, which stayed at its minimum for good. Nothing is written to the
+register, and the car is still raised only while the voltage is clear and only
+up to `--maximum-import-kw`. If the inverter does enforce so low a limit, the
+battery supplies the car, as it did before there was an order. With import
+control on, a register outside the configured range is the household's own limit,
+and the car is left alone.
+
+### What a lost cloud link means
+
+Without fresh data from the charger the car reads as not charging. There is
+then no order: the car draws what its last limit allows, the inverter gives the
+battery the rest, and only the ceiling answers a low voltage. How long the
+voltage stays low then depends on what the car was drawing when the link went.
+A car in first place really does draw its maximum, so on a weak supply `ev`
+spends longer at a low voltage than `battery` does, and longer than it did when
+the car was often left below its maximum: in 24 simulated weak evenings with
+link drops, 3,698 samples at or below the minimum against 2,919 before. The
+cuts are no slower, and neither the emergency samples nor the lowest voltage
+got worse. On a weak supply prefer `battery`, or limit the car with
+`--ev-first-kw` or `--ev-maximum-current`.
+
+### Changing the order on the running poller
+
+A Wattlark hub changes any of the five settings by writing a `charge-order`
+line to the poller's stdin (see `docs/stream-contract.md`). It used to restart
+the poller, and the data logger then refused new connections for minutes. The
+voltage controller keeps the configuration it started with and reads none of
+these settings, so a live change cannot alter how the voltage is protected. It
+writes no register and does not touch the recovery journal.
 
 `VoltageControlRuntime._allocate_ev_priority` is the only place amps and
-watts meet: it reads the controller's decision in watts, takes the car's new
+watts meet in a cut: it reads the controller's decision in watts, takes the car's new
 share from `allocate_import_step`, converts it to milliamps using the live
 meter voltage, and commands that. The ceiling change in the decision is left
 as it was, so a failed Hypervolt command still lowers the ceiling. The reallocation only runs
 when the car is confirmed charging, `--hypervolt-enable` is set, and the
-controller's decision this cycle was an import mode reduction, restore or
-emergency action — a holding decision is left alone.
+controller's decision this cycle was an import mode reduction or emergency
+action, or a restore under `balanced` without a share.
 
 ## Tighter voltage limits while the car is charging
 
@@ -252,7 +347,11 @@ activate EV-aware behaviour unless the feature was actually turned on.
 | --- | --- | --- |
 | `--hypervolt-enable` | Off | Master opt-in; requires `--dynamic-voltage-control` |
 | `--hypervolt-credentials` | `<state dir>/hypervolt.json` | Refresh-token file written by `hypervolt-login` |
-| `--ev-priority` | `battery` | `battery`, `ev` or `balanced` — see above |
+| `--ev-priority` | `battery` | `battery`, `ev` or `balanced`: who gets the grid power after the house; see above |
+| `--battery-first-kw` | 0 (no limit) | With `battery`: the battery comes first for up to this much; 0.5 to 25 kW |
+| `--battery-first-until-percent` | 100 (always) | With `battery`: the level at which the car comes first; 10 to 100 |
+| `--ev-first-kw` | 0 (no limit) | With `ev`: the car comes first for up to this much; 1.5 to 25 kW |
+| `--ev-share-percent` | 0 (half of each change) | With `balanced`: the car's part of the power left after the house; 10 to 90 |
 | `--ev-minimum-voltage` / `--ev-maximum-voltage` | 207.0 / 253.0 V | Tightened bounds applied while the car is charging or an Octopus charge is planned |
 | `--ev-minimum-current` / `--ev-maximum-current` | 6.0 / 32.0 A | Clamp for the commanded charging current |
 | `--ev-stale-age` | 30 s | Telemetry older than this reads as "not charging" |
@@ -304,7 +403,10 @@ exposes the same overrides as hidden CLI flags for the end-to-end tests.
 
 `test_hypervolt_client.py` covers the client and credentials handling in
 isolation, bad replies included. `test_simulated_plant.py` covers control with a
-car plugged in while the cloud hangs, refuses or closes, and the backoff. `test_voltage_control.py`'s `AllocateImportStepTests` and
+car plugged in while the cloud hangs, refuses or closes, and the backoff.
+`test_charge_order.py` covers the charge order in the same simulated house, from
+the split each setting reaches to a charger that is slow or rounds its limit.
+`test_voltage_control.py`'s `AllocateImportStepTests` and
 `EvActivationAndBoundsTests` cover the arbitration function and the tightened
 bounds as pure logic, with no network involved. `test_end_to_end.py`'s
 `HypervoltPriorityTests` runs the real CLI as a subprocess against both a
@@ -341,7 +443,8 @@ commands into the same `bin` directory.
 
 ## Stream contract
 
-`voltage_control.ev_priority`, `voltage_control.ev_charging` and
+`voltage_control.ev_priority`, `voltage_control.charge_order`,
+`voltage_control.ev_charging` and
 `voltage_control.hypervolt_actuator` are new, purely additive fields inside
 the existing `voltage_control` object — see `docs/stream-contract.md` for the
 full shape. No `schema_version` bump was needed: none of the changes rename,

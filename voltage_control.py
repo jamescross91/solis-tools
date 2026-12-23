@@ -10,11 +10,12 @@ import json
 import math
 import os
 import tempfile
-from collections.abc import Sequence
+from collections import deque
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 # Hardware limits Hypervolt itself enforces; see hypervolt_client.py. Kept
 # here too, duplicated rather than imported, because this module is
@@ -22,14 +23,54 @@ from typing import Any
 HYPERVOLT_MIN_CURRENT_A = 6.0
 HYPERVOLT_MAX_CURRENT_A = 32.0
 
-# The priority arbitration between battery charging and EV charging is a
-# closed, three-way choice, not an open enum: "battery" and "ev" each say
-# which one is backed off first when import needs to be trimmed (and which
-# one gets headroom back first once it doesn't); "balanced" splits a change
-# between both. Kept as plain strings, like `ControlDecision.mode`, rather
-# than a str Enum, so the value serialises through `configuration_dict`'s
-# blanket asdict() as an ordinary string without special-casing it there.
+# Who gets the grid power left after the house: "battery" and "ev" name the
+# charger that comes first, "balanced" shares it. A closed, three-way choice,
+# kept as plain strings, like `ControlDecision.mode`, rather than a str Enum,
+# so the value serialises through `configuration_dict`'s blanket asdict() as an
+# ordinary string without special-casing it there.
 EV_PRIORITIES = ("battery", "ev", "balanced")
+
+# The range of the limit on the charger in first place; 0 is no limit. A car
+# cannot be held below 6 A, about 1.4 kW, so its limit starts above that.
+FIRST_KW_MINIMUMS = {"battery_first_kw": 0.5, "ev_first_kw": 1.5}
+FIRST_KW_MAXIMUM = 25.0
+
+# The charge order as it is named on stdin and in the stream, with the
+# configuration field each name sets. Only these can change on a running
+# poller, so nothing sent to it can move a voltage limit.
+CHARGE_ORDER_FIELDS = {
+    "ev_priority": "ev_priority",
+    "battery_first_kw": "battery_first_w",
+    "battery_first_until_percent": "battery_first_until_percent",
+    "ev_first_kw": "ev_first_w",
+    "ev_share_percent": "ev_share_percent",
+}
+
+
+def _check_first_kw(key: str, kilowatts: float) -> None:
+    # NaN and infinity get here too, and are inside no range.
+    minimum_kw = FIRST_KW_MINIMUMS[key]
+    if kilowatts and not minimum_kw <= kilowatts <= FIRST_KW_MAXIMUM:
+        raise ValueError(
+            f"--{key.replace('_', '-')} must be 0 for no limit, "
+            f"or between {minimum_kw:g} and {FIRST_KW_MAXIMUM:g}"
+        )
+
+
+def charge_order_values(settings: Mapping[str, Any]) -> dict[str, Any]:
+    """The charge order as configuration fields, from its names on the command
+    line and on stdin. A limit in kW is checked before it is rounded to watts:
+    0.0001 kW rounds to 0 W, which means no limit, and a figure near the largest
+    a float can hold cannot be rounded at all."""
+    values: dict[str, Any] = {}
+    for key, value in settings.items():
+        if key not in CHARGE_ORDER_FIELDS:
+            raise ValueError(f"{key} is not part of the charge order")
+        if key in FIRST_KW_MINIMUMS:
+            _check_first_kw(key, value)
+            value = round(value * 1_000)
+        values[CHARGE_ORDER_FIELDS[key]] = value
+    return values
 
 
 class VoltageControlState(str, Enum):
@@ -92,6 +133,13 @@ class DynamicVoltageConfiguration:
     filter_time_constant_s: float = 6.0
     hypervolt_enabled: bool = False
     ev_priority: str = "battery"
+    # Each order has its own refinements, and one that belongs to another order
+    # is kept and ignored. A limit shared by both orders would turn "battery
+    # first for up to 3 kW" into "car first for up to 3 kW" on a switch.
+    battery_first_w: int = 0  # 0 is no limit.
+    battery_first_until_percent: int = 100  # 100 is always.
+    ev_first_w: int = 0  # 0 is no limit.
+    ev_share_percent: int = 0  # 0 is half of each change.
     # Hypervolt's PEN-fault protection opens the contactor when line-neutral
     # voltage stays above 253 V or below 207 V for five seconds (BS 7671
     # 722.411.4.1), then needs 30 s back inside the band before it resumes.
@@ -182,6 +230,12 @@ class DynamicVoltageConfiguration:
             raise ValueError("dynamic export is blocked until this installation is validated")
         if self.ev_priority not in EV_PRIORITIES:
             raise ValueError(f"--ev-priority must be one of {', '.join(EV_PRIORITIES)}")
+        for key in FIRST_KW_MINIMUMS:
+            _check_first_kw(key, getattr(self, CHARGE_ORDER_FIELDS[key]) / 1_000)
+        if not 10 <= self.battery_first_until_percent <= 100:
+            raise ValueError("--battery-first-until-percent must be between 10 and 100")
+        if self.ev_share_percent and not 10 <= self.ev_share_percent <= 90:
+            raise ValueError("--ev-share-percent must be 0 for half of each change, or 10 to 90")
         if not 180 <= self.ev_minimum_voltage_v < self.ev_maximum_voltage_v <= 280:
             raise ValueError(
                 "Hypervolt voltage limits must satisfy 180 <= minimum < maximum <= 280"
@@ -212,6 +266,44 @@ class DynamicVoltageConfiguration:
     @property
     def effective_maximum_export_w(self) -> int:
         return min(self.maximum_export_w, self.site_export_permission_w)
+
+    @property
+    def halves_each_change(self) -> bool:
+        """`balanced` without a share: the car's part is half of every change to
+        the import limit, and nothing holds the result to a proportion."""
+        return self.ev_priority == "balanced" and not self.ev_share_percent
+
+    def charge_order(self) -> dict[str, Any]:
+        """The charge order under the names used on stdin and in the stream."""
+        return {
+            key: getattr(self, field) / 1_000 if key.endswith("_kw") else getattr(self, field)
+            for key, field in CHARGE_ORDER_FIELDS.items()
+        }
+
+    def with_charge_order(self, changes: Mapping[str, Any]) -> DynamicVoltageConfiguration:
+        """A validated copy with some of the charge order changed."""
+        changed = replace(self, **charge_order_values(changes))
+        changed.validate()
+        return changed
+
+    def describe_charge_order(self) -> str:
+        if self.ev_priority == "battery":
+            text = "house, battery, car"
+            if self.battery_first_w:
+                text += f"; the battery first for up to {self.battery_first_w / 1_000:g} kW"
+            if self.battery_first_until_percent < 100:
+                text += (
+                    f"; the car first once the battery reaches {self.battery_first_until_percent}%"
+                )
+            return text
+        if self.ev_priority == "ev":
+            text = "house, car, battery"
+            if self.ev_first_w:
+                text += f"; the car first for up to {self.ev_first_w / 1_000:g} kW"
+            return text
+        if self.ev_share_percent:
+            return f"house, then {self.ev_share_percent}% of the rest to the car"
+        return "house, then half of each change to the car"
 
 
 @dataclass(frozen=True)
@@ -677,6 +769,13 @@ class DynamicVoltageController:
             self.pending_observation = _SensitivityObservation(
                 mode, old_w, new_w, voltage_v, now, grid_kw
             )
+
+    def expect_car_to_rise(self) -> None:
+        """The car has been given more current. The rise in import to come is the
+        car's own demand, not demand this controller released by raising the
+        import limit, so none of it may be counted as such."""
+        self.import_controlled_demand_w = 0
+        self.pending_observation = None
 
     def _update_sensitivity(self, sample: GridTelemetrySample) -> None:
         if (
@@ -1226,6 +1325,10 @@ def allocate_import_step(
     knowledge of Hypervolt. This function only decides which of the two
     controllable consumers absorbs that change.
 
+    `priority` names who is protected here, which is not always the charge
+    order: `ChargeSharing.cut_floor_w` expresses every order but the plain
+    "balanced" as "ev" with a floor under the battery.
+
     Under "battery" priority the EV is the flexible resource: it absorbs a
     cut first, down to `ev_min_w`, and — deliberately symmetrically — also
     absorbs a restore first, up to `ev_max_w`, before the battery's own
@@ -1267,6 +1370,339 @@ def allocate_import_step(
         new_ev, _ = move(new_ev, ev_min_w, ev_max_w, leftover - extra)
         battery_result, ev_result = new_battery, new_ev
     return round(battery_result), round(ev_result)
+
+
+class SharingSample(NamedTuple):
+    """What `ChargeSharing.tick` is told about one poll."""
+
+    now: float
+    ceiling_w: float
+    import_w: float
+    # Positive while charging, negative while discharging.
+    battery_w: float
+    voltage_v: float
+    filtered_voltage_v: float
+    # Above the first the voltage is clear; below the second nothing is raised.
+    clear_voltage_v: float
+    hold_voltage_v: float
+    sensitivity_v_per_kw: float | None
+    limit_a: float
+    # None when the charger has not reported since it followed the last command.
+    draw_a: float | None
+    settled: bool
+
+
+class _SharingPoint(NamedTuple):
+    at: float
+    house_w: float
+    headroom_w: float
+    battery_w: float
+
+
+class _CarTarget(NamedTuple):
+    car_w: float
+    # How far the car may be from it before it is worth a command.
+    band_w: float
+    # The battery's part behind this target.
+    reserve_w: float
+
+
+class ChargeSharing:
+    """Works out the car's current from the charge order.
+
+    The import limit caps the whole site and the inverter gives the battery
+    whatever the house and the car leave under it, so the car's current is the
+    one lever that shares the power out. The first charger gets everything it
+    can use, and the second what is left.
+
+    This is a rule and nothing else: it reads measurements, never writes, and
+    never changes a cut to the import limit. The car is raised only into room
+    that has been measured, or against a battery measured above its part, and
+    never because the limit is about to be raised.
+    """
+
+    # Import this close to the ceiling is being held down by it, so what the
+    # battery takes says nothing about what it wants.
+    PINNED_W = 300
+    # Room left above what the battery wants, more than PINNED_W so that the
+    # battery is seen to have all it wants.
+    WANT_MARGIN_W = 500
+    # Kept from the car when the battery has no part, so that ordinary noise in
+    # the house load does not start a discharge.
+    SPARE_W = 250
+    BAND_W = 200
+    # Wider where the battery follows the car: both ends of the split move.
+    SHARE_BAND_W = 450
+    STEP_W = 500
+    # The inverter gives way over some seconds. A larger raise put the site
+    # 1.6 kW over its limit for that long.
+    MAX_RAISE_W = 2_000
+    # Long enough to remember a kettle, so the car is not raised between boils.
+    HOUSE_MEMORY_S = 120.0
+    # How long the charger may take to follow a command before its limit is
+    # judged by what the car draws anyway.
+    FOLLOW_S = 20.0
+    FOLLOWING_A = 1.2
+    GAP_S = 30.0
+    STEADY_BATTERY_W = 300
+    WANT_GROWN_W = 600
+    LEVEL_HYSTERESIS_PERCENT = 5
+    # A level that read 0% for half a minute once handed the order over twice.
+    LEVEL_HOLD_S = 60.0
+    UNKNOWN_V_PER_KW = 2.0
+
+    def __init__(
+        self, configuration: DynamicVoltageConfiguration, minimum_a: float, maximum_a: float
+    ):
+        self.configuration = configuration
+        self.minimum_a = minimum_a
+        self.maximum_a = maximum_a
+        self.cut_hold_s = configuration.settle_time_s
+        self.raise_hold_s = 2 * configuration.settle_time_s
+        # Whether the battery has reached the level at which the car comes first.
+        self.level_reached = False
+        self.level_judged = False
+        self.level_differs_since: float | None = None
+        self.commanded_at: float | None = None
+        self.commanded_a: float | None = None
+        self.holding_since: float | None = None
+        self.points: deque[_SharingPoint] = deque()
+        # What the battery takes when nothing holds it back, once seen.
+        self.battery_wants_w: float | None = None
+
+    def configure(self, configuration: DynamicVoltageConfiguration) -> None:
+        """Take a new charge order. What the house uses and what the battery
+        wants have not changed, so both are kept."""
+        self.configuration = configuration
+        self.level_judged = False
+        self.level_differs_since = None
+        if not self._hands_over_at_a_level():
+            self.level_reached = False
+
+    def note_command(self, now: float, amps: float) -> None:
+        """The car has been given another current: both waits start again."""
+        self.commanded_at = now
+        self.commanded_a = amps
+        self.holding_since = None
+
+    def _hands_over_at_a_level(self) -> bool:
+        c = self.configuration
+        return c.ev_priority == "battery" and c.battery_first_until_percent < 100
+
+    def note_level(self, percent: float | None, now: float) -> None:
+        """Take the battery's level from every poll, car or no car. One that is
+        missing leaves whoever is first where they are."""
+        if not self._hands_over_at_a_level() or percent is None or not 0 <= percent <= 100:
+            return
+        until = self.configuration.battery_first_until_percent
+        if not self.level_judged:
+            self.level_judged = True
+            self.level_reached = percent >= until
+            return
+        reached = (
+            percent > until - self.LEVEL_HYSTERESIS_PERCENT
+            if self.level_reached
+            else percent >= until
+        )
+        if reached == self.level_reached:
+            self.level_differs_since = None
+        elif self.level_differs_since is None:
+            self.level_differs_since = now
+        elif now - self.level_differs_since >= self.LEVEL_HOLD_S:
+            self.level_reached = reached
+            self.level_differs_since = None
+
+    @property
+    def first(self) -> str:
+        """Who comes first now, which a battery level can change."""
+        if self.configuration.ev_priority == "battery" and self.level_reached:
+            return "ev"
+        return self.configuration.ev_priority
+
+    def reserve_w(self, available_w: float) -> float:
+        """The battery's guaranteed part of the power left after the house."""
+        c = self.configuration
+        available_w = max(0.0, available_w)
+        if self.first == "balanced":
+            return available_w * (100 - c.ev_share_percent) / 100
+        if self.first == "battery":
+            return c.battery_first_w or math.inf
+        # The car's limit belongs to its own order. It does not apply once the
+        # battery has reached its level: no screen shows it there.
+        if c.ev_priority == "ev" and c.ev_first_w:
+            return max(0.0, available_w - c.ev_first_w)
+        return 0.0
+
+    def cut_floor_w(self, battery_w: float, available_after_w: float) -> int:
+        """What a cut may not take from the battery while the car has any to give."""
+        return round(min(battery_w, self.reserve_w(available_after_w)))
+
+    def _target(self, sample: SharingSample, house_w: float, pinned: bool) -> _CarTarget:
+        available_w = sample.ceiling_w - house_w
+        reserve_w = self.reserve_w(available_w)
+        wants_w = self.battery_wants_w if pinned else sample.battery_w
+        band_w: float = self.BAND_W
+        if wants_w is not None and reserve_w > 0 and wants_w <= reserve_w:
+            # The battery cannot use all of its part, so the car gets the rest.
+            car_w = available_w - wants_w - self.WANT_MARGIN_W
+            reserve_w = wants_w
+        elif reserve_w == math.inf:
+            # Everything is the battery's until it is known what it wants.
+            car_w = 0.0
+        elif self.configuration.ev_priority == "ev" and reserve_w == 0:
+            car_w = available_w
+            band_w = 0.0  # This one only climbs, so it cannot hunt.
+        else:
+            car_w = available_w - max(reserve_w, self.SPARE_W)
+            band_w = self.SHARE_BAND_W
+        volts = sample.voltage_v
+        car_w = min(self.maximum_a * volts, max(self.minimum_a * volts, car_w))
+        return _CarTarget(car_w, band_w, reserve_w)
+
+    def unconfirmed_a(self, limit_a: float, now: float) -> float | None:
+        """The last command, while the charger may still be taking it and has not
+        yet reported it as its limit."""
+        if (
+            self.commanded_at is None
+            or self.commanded_a is None
+            or now - self.commanded_at >= self.FOLLOW_S
+            # Less than an amp, the smallest command, but room for a charger
+            # that rounds a cut down to whole amps.
+            or abs(limit_a - self.commanded_a) < 1
+        ):
+            return None
+        return self.commanded_a
+
+    def _following(self, sample: SharingSample) -> bool:
+        """Whether the last command is still on its way. Until the charger
+        confirms it, the limit it reports is the one before, and a car drawing
+        that has not followed anything: the command would be sent again, or a cut
+        replaced by a raise the charger never had time to make room for."""
+        if self.commanded_at is None or sample.now - self.commanded_at >= self.FOLLOW_S:
+            return False
+        return (
+            self.unconfirmed_a(sample.limit_a, sample.now) is not None
+            or sample.draw_a is None
+            or abs(sample.draw_a - sample.limit_a) > self.FOLLOWING_A
+        )
+
+    def tick(self, sample: SharingSample) -> tuple[float, str] | None:
+        """The current the car should be given now and why, or None to leave it."""
+        if not sample.settled:
+            return None
+        now = sample.now
+        if self._following(sample):
+            return None
+        draw_a = sample.limit_a if sample.draw_a is None else sample.draw_a
+        draw_w = draw_a * sample.voltage_v
+        headroom_w = sample.ceiling_w - sample.import_w
+        pinned = headroom_w < self.PINNED_W
+        if self.points and now - self.points[-1].at > self.GAP_S:
+            self.points.clear()
+            self.holding_since = None
+            self.battery_wants_w = None
+        if self.holding_since is None:
+            self.holding_since = now
+        self.points.append(
+            _SharingPoint(
+                now, sample.import_w - draw_w - sample.battery_w, headroom_w, sample.battery_w
+            )
+        )
+        while now - self.points[0].at > self.HOUSE_MEMORY_S:
+            self.points.popleft()
+        recent = [
+            point
+            for point in self.points
+            if point.at >= max(self.holding_since, now - self.raise_hold_s)
+        ]
+        lasted_s = now - self.holding_since
+        steady = all(
+            abs(point.battery_w - sample.battery_w) < self.STEADY_BATTERY_W for point in recent
+        )
+        if pinned:
+            if (
+                self.battery_wants_w is not None
+                and sample.battery_w > self.battery_wants_w + self.WANT_GROWN_W
+            ):
+                self.battery_wants_w = None
+        elif (
+            lasted_s >= self.raise_hold_s
+            and steady
+            and all(point.headroom_w >= self.PINNED_W for point in recent)
+        ):
+            self.battery_wants_w = sample.battery_w
+
+        if lasted_s >= self.cut_hold_s and sample.limit_a > self.minimum_a:
+            amps = self._lowered(sample, recent, draw_w, pinned)
+            if amps is not None:
+                return amps, "leaving the battery its part"
+        if (
+            lasted_s >= self.raise_hold_s
+            and sample.limit_a < self.maximum_a
+            # A car not using what it has cannot use more.
+            and sample.limit_a - draw_a <= self.FOLLOWING_A
+            and (pinned or steady)
+        ):
+            amps = self._raised(sample, recent, pinned)
+            if amps is not None:
+                return amps, "giving the car its part"
+        return None
+
+    @staticmethod
+    def _whole_amps(watts: float, volts: float) -> int:
+        """A charger that rounds down would never show a smaller step, and the
+        same command would be sent for ever. The margin is for the division:
+        24 A turned into watts and back can come to a hair under 24, and the car
+        was then sent 23 A and 24 A in turn."""
+        return math.floor(watts / volts + 0.02)
+
+    def _lowered(
+        self, sample: SharingSample, recent: Sequence[_SharingPoint], draw_w: float, pinned: bool
+    ) -> float | None:
+        """One command, straight to the target. The lowest house load counts, so
+        that a passing one does not cost the car anything."""
+        since = sample.now - self.cut_hold_s
+        house_w = min(point.house_w for point in recent if point.at >= since)
+        target = self._target(sample, house_w, pinned)
+        car_w = target.car_w
+        if self.configuration.ev_priority == "ev":
+            # The battery covers a house load that comes on top of a car in
+            # first place; the car keeps what it was promised.
+            car_w = max(car_w, self.configuration.ev_first_w or self.maximum_a * sample.voltage_v)
+        amps = max(self.minimum_a, self._whole_amps(car_w, sample.voltage_v))
+        return amps if draw_w - car_w > target.band_w and amps < sample.limit_a else None
+
+    def _raised(
+        self, sample: SharingSample, recent: Sequence[_SharingPoint], pinned: bool
+    ) -> float | None:
+        """A step up, no larger than the voltage and the inverter can follow."""
+        volts = sample.voltage_v
+        limit_w = sample.limit_a * volts
+        points = recent if self.configuration.ev_priority == "ev" else self.points
+        target = self._target(sample, max(point.house_w for point in points), pinned)
+        wish_w = target.car_w - limit_w
+        # The last amp to the maximum is worth a command, whatever the band.
+        if wish_w < min(target.band_w, self.maximum_a * volts - limit_w - 1):
+            return None
+        # The filter takes about ten seconds to show a sag. A raise sized by it
+        # alone turned a sag the site could stand into an emergency.
+        measured_v = min(sample.filtered_voltage_v, volts)
+        if measured_v > sample.clear_voltage_v:
+            spare_v = measured_v - sample.clear_voltage_v
+            step_w = spare_v / (sample.sensitivity_v_per_kw or self.UNKNOWN_V_PER_KW) * 500
+            wish_w = min(wish_w, self.MAX_RAISE_W, max(self.STEP_W, step_w))
+        elif (
+            measured_v < sample.hold_voltage_v or sample.battery_w - target.reserve_w < self.STEP_W
+        ):
+            return None
+        else:
+            # The voltage controller holds the voltage in this band for as long
+            # as the voltage limits the import, so waiting for it to clear would
+            # be waiting for ever. The battery has power that is the car's, and
+            # moving it from one to the other leaves the import as it is.
+            wish_w = min(wish_w, self.STEP_W if pinned else volts)
+        amps = min(self.maximum_a, self._whole_amps(limit_w + wish_w, volts))
+        return amps if amps > sample.limit_a else None
 
 
 class JournalError(Exception):
