@@ -18,8 +18,19 @@ running menu-bar app before upgrading.
 Dynamic voltage control stays off unless you turned it on, and export control
 still needs its validation record. With control on, two things differ at once:
 `--ev-priority battery` and `ev` share power as described under Changed, and a
-limit set in the Solis app is the most the control will set until it is changed
-again.
+limit set in the Solis app after the upgrade is the most the control will set
+until it is changed again.
+
+A limit set before the upgrade, or in force when control is first turned on, is
+only handed back when the control has finished with it. As in 0.10.0, the
+control still goes above it, up to the configured maximum. To make it the most
+the control will set, change it in the Solis app to a slightly different value
+while the monitor runs and leave it there, or lower `--maximum-import-kw` or
+`--maximum-export-kw`. Check both limits in the Solis app after upgrading,
+because an earlier version may have left one reduced.
+
+Before going back to 0.10.0, stop the monitor normally and check both limits.
+After a crash, 0.10.0 can take a reduced limit for the household's own.
 
 ### Security
 
@@ -194,13 +205,14 @@ again.
   session was dropped again and again and a low voltage was never answered.
   The meter is now read again just before an increase, an accepted reduction is
   always sent, and a refused write is held rather than dropping the session.
-- A limit set in the Solis app is never overwritten or exceeded. An emergency
-  cut was counted from the last known limit without looking, so it could raise
-  a lower one; a limit lowered during charging was trimmed on down to 1 kW; and
-  the controller climbed above the chosen value. It is now the most the
-  controller will set until it is changed again, restarts included. Set it to
-  the configured maximum to give the controller its whole range back.
-  The stream says so when it is what stops the import ceiling rising.
+- A limit set in the Solis app since the upgrade is never overwritten or
+  exceeded. An emergency cut was counted from the last known limit without
+  looking, so it could raise a lower one; a limit lowered during charging was
+  trimmed on down to 1 kW; and the controller climbed above the chosen value.
+  It is now the most the controller will set until it is changed again,
+  restarts included. Set it to the configured maximum to give the controller
+  its whole range back. The stream says so when it is what stops the import
+  ceiling rising.
 - A limit set outside the configured range suspends control of that direction,
   with the reason, until it is back in range. It used to stop the monitor. So
   did a change made during an unconfirmed write, which also kept it from

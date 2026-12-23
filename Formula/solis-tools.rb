@@ -4,7 +4,7 @@ class SolisTools < Formula
   desc "Nmon-inspired terminal monitor for Solis hybrid inverters"
   homepage "https://github.com/jamescross91/solis-tools"
   url "https://github.com/jamescross91/solis-tools/releases/download/v0.11.0/solis-tools-0.11.0.tar.gz"
-  sha256 "309564e6f9baa418574e2f2894f1633c81a39240e2cca1c4edb55a6eb958441a"
+  sha256 "d9a2ae48d93a23916f359dbac2779c905c69003541f1f41f8a651df9b11dbced"
   license "GPL-3.0-only"
 
   # `brew install --HEAD solis-tools` builds the current main branch, so a change
