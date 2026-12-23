@@ -53,9 +53,9 @@ versioning](https://semver.org/spec/v2.0.0.html).
   passed on at once instead of after 15 minutes. An unchanged plan is no longer
   sent again every 15 seconds.
 - `hypervolt-login` and `octopus-login` always say why they failed. With no
-  internet, an unusable reply, a folder that cannot be written or nothing typed
-  they could end in a traceback, and the sign-in forms then said only that the
-  sign-in had failed, as if the password were wrong.
+  internet, an unusable reply, a folder that cannot be written, nothing typed or
+  something typed that is not text they could end in a traceback, and the sign-in
+  forms then said only that the sign-in had failed, as if the password were wrong.
 - A Hypervolt login that is refused without the connection being closed is
   reported and tried again with a growing delay. The charger showed as connected,
   with no readings and no error. The delay now also grows when the cloud answers

@@ -10,6 +10,7 @@ pinned here rather than only proven by running the app.
 from __future__ import annotations
 
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -22,6 +23,9 @@ from fake_hypervolt import FakeHypervoltCloud
 
 LOGIN = str(Path(__file__).with_name("hypervolt_login.py"))
 TIMEOUT = 10
+# Python on a Mac refuses bytes that are not text as it reads them, before the
+# prompt's line has ended. In a C locale, as on CI's Linux, it lets them past.
+STRICT = {"PYTHONIOENCODING": "utf-8:strict"}
 
 
 def run_login(
@@ -31,6 +35,7 @@ def run_login(
     password: str = "hunter2",
     email: str = "driver@example.com",
     stdin: str | None = None,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
@@ -52,6 +57,7 @@ def run_login(
         ],
         input=password + "\n" if stdin is None else stdin,
         errors="surrogateescape",
+        env={**os.environ, **(env or {})},
         # As the hub runs it: no terminal for getpass to prefer to stdin.
         start_new_session=True,
         capture_output=True,
@@ -114,6 +120,11 @@ class HypervoltLoginTests(unittest.TestCase):
                     ("token as path", run_login(fake, Path("eyJx")), "not a file path"),
                     ("nothing typed", run_login(fake, good, stdin=""), "typed"),
                     ("not text", run_login(fake, good, stdin="hunter2\udcff\n"), "unexpected"),
+                    (
+                        "not text, on a Mac",
+                        run_login(fake, good, stdin="hunter2\udcff\n", env=STRICT),
+                        "unexpected UnicodeDecodeError",
+                    ),
                 ):
                     with self.subTest(name):
                         self.assertNotEqual(result.returncode, 0)

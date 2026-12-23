@@ -101,7 +101,7 @@ def main() -> int:
         return 2
     except Exception as exc:
         # Only the kind: the text of a surprise could quote the password.
-        print(f"error: unexpected {type(exc).__name__}; nothing was saved", file=sys.stderr)
+        print(f"\nerror: unexpected {type(exc).__name__}; nothing was saved", file=sys.stderr)
         return 1
 
 

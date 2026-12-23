@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import stat
 import subprocess
@@ -681,7 +682,13 @@ class HubPlanFileTests(unittest.TestCase):
 
 class LoginTests(unittest.TestCase):
     def run_login(
-        self, fake: FakeOctopusApi, path: Path, key: str, *extra: str, stdin: str | None = None
+        self,
+        fake: FakeOctopusApi,
+        path: Path,
+        key: str,
+        *extra: str,
+        stdin: str | None = None,
+        env: dict[str, str] | None = None,
     ):
         return subprocess.run(
             [
@@ -697,6 +704,8 @@ class LoginTests(unittest.TestCase):
                 *extra,
             ],
             input=key + "\n" if stdin is None else stdin,
+            errors="surrogateescape",
+            env={**os.environ, **(env or {})},
             capture_output=True,
             text=True,
             timeout=10,
@@ -810,6 +819,17 @@ class LoginTests(unittest.TestCase):
                 ("offline", self.run_login(closed, good, FAKE_API_KEY), "unreachable"),
                 ("key as path", self.run_login(fake, Path(FAKE_API_KEY), "x"), "not a file path"),
                 ("nothing typed", self.run_login(fake, good, FAKE_API_KEY, stdin=""), "typed"),
+                (
+                    # As Python on a Mac reads it: refused before the prompt's line has ended.
+                    "not text",
+                    self.run_login(
+                        fake,
+                        good,
+                        FAKE_API_KEY + "\udcff",
+                        env={"PYTHONIOENCODING": "utf-8:strict"},
+                    ),
+                    "unexpected UnicodeDecodeError",
+                ),
             ):
                 with self.subTest(name):
                     self.assertNotEqual(result.returncode, 0)
