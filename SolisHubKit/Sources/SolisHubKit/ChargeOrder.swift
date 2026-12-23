@@ -495,8 +495,13 @@ extension HubSettingsState {
     /// there is a `notice` show it and wait for another click before applying.
     public func movingEdit(_ draft: HubControlSettings, onto later: HubSettingsState) -> HubMovedEdit {
         guard later.settings != settings else { return HubMovedEdit(draft: draft, notice: nil) }
-        let moved = draft.movingEdit(from: settings, onto: later.settings)
+        var moved = draft.movingEdit(from: settings, onto: later.settings)
         guard draft != settings else { return HubMovedEdit(draft: moved, notice: nil) }
+        if moved.evPriority != draft.evPriority {
+            // The fields of the order that was on screen have gone, as when the
+            // person chooses another, so a figure half typed in one goes too.
+            moved.chargeOrder.putBackOutOfRange(saved: later.settings.chargeOrder)
+        }
         let changed = "The hub's settings have been changed elsewhere since this form read them. "
         return HubMovedEdit(
             draft: moved,

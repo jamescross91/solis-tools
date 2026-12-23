@@ -540,6 +540,48 @@ final class ChargeOrderTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(done.notice).contains("nothing to apply"))
     }
 
+    /// Its field is no longer on screen, so nobody could correct it, and it
+    /// would block Apply.
+    func testAHalfTypedFigureGoesWhenTheOrderWasChangedElsewhere() throws {
+        let cases: [(from: String, to: String, type: (inout HubControlSettings) -> Void)] = [
+            ("battery", "ev", { $0.batteryFirstKw = 30 }),
+            ("battery", "ev", { $0.batteryFirstUntilPercent = 5 }),
+            ("ev", "battery", { $0.evFirstKw = 1 }),
+            ("balanced", "ev", { $0.evSharePercent = 5 }),
+        ]
+        let hub = try state(live: Self.allLive)
+        func holding(_ settings: HubControlSettings) -> HubSettingsState {
+            HubSettingsState(
+                settings: settings, source: hub.source, exportControlValidated: hub.exportControlValidated,
+                hypervolt: hub.hypervolt, octopus: hub.octopus, restarted: nil,
+                liveSettings: hub.liveSettings, message: nil
+            )
+        }
+        for (from, to, type) in cases {
+            var base = hub.settings
+            base.evPriority = from
+            let before = holding(base)
+            var draft = base
+            type(&draft)
+            draft.minimumVoltage = 210
+            XCTAssertNotNil(draft.chargeOrder.problem, from)
+
+            var other = base
+            other.evPriority = to
+            let moved = before.movingEdit(draft, onto: holding(other)).draft
+            var expected = other
+            expected.minimumVoltage = 210
+            XCTAssertEqual(moved, expected, from)
+            XCTAssertNil(moved.chargeOrder.problem, from)
+
+            // With the order left alone the field is still there to correct.
+            other = base
+            other.maximumImportKw = 8
+            let kept = before.movingEdit(draft, onto: holding(other)).draft
+            XCTAssertNotNil(kept.chargeOrder.problem, from)
+        }
+    }
+
     /// Nobody knows what is being replaced, so nothing goes in unasked.
     func testEveryPromptWarnsWhenTheHubDidNotAnswer() throws {
         let edits: [(inout HubControlSettings) -> Void] = [
