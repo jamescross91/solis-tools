@@ -134,6 +134,7 @@ final class StreamContractTests: XCTestCase {
         XCTAssertNil(details.evPriority)
         XCTAssertNil(details.evCharging)
         XCTAssertNil(details.hypervoltActuator)
+        XCTAssertNil(details.chargeOrder)
         XCTAssertNil(details.evVoltageLimitsActive)
         XCTAssertNil(details.octopusSchedule)
     }
@@ -227,6 +228,12 @@ final class StreamContractTests: XCTestCase {
               "export_write_validated": false,
               "daily_summary": null, "recovery_note": null,
               "ev_priority": "battery", "ev_charging": true,
+              "live_settings": ["ev_priority", "battery_first_kw"],
+              "charge_order": {
+                "ev_priority": "battery", "battery_first_kw": 3.0,
+                "battery_first_until_percent": 80, "ev_first_kw": 4.0,
+                "ev_share_percent": 50, "first": "ev"
+              },
               "hypervolt_actuator": {
                 "connected": true, "commanded_current_a": 22.5,
                 "minimum_current_a": 6.0, "maximum_current_a": 32.0,
@@ -242,6 +249,13 @@ final class StreamContractTests: XCTestCase {
         )
         XCTAssertEqual(details.evPriority, "battery")
         XCTAssertEqual(details.evCharging, true)
+        let order = try XCTUnwrap(details.chargeOrder)
+        XCTAssertEqual(order.evPriority, "battery")
+        XCTAssertEqual(order.batteryFirstKw, 3)
+        XCTAssertEqual(order.batteryFirstUntilPercent, 80)
+        XCTAssertEqual(order.evFirstKw, 4)
+        XCTAssertEqual(order.evSharePercent, 50)
+        XCTAssertEqual(order.first, "ev")
         let hypervolt = try XCTUnwrap(details.hypervoltActuator)
         XCTAssertTrue(hypervolt.connected)
         XCTAssertEqual(hypervolt.commandedCurrentA, 22.5)
@@ -253,6 +267,31 @@ final class StreamContractTests: XCTestCase {
         XCTAssertEqual(hypervolt.sessionEnergyKwh, 6.4)
         XCTAssertEqual(hypervolt.telemetryAgeS, 1.2)
         XCTAssertEqual(hypervolt.lastFrameAgeS, 0.4)
+    }
+
+    /// The status line says who is first now, not only what was chosen.
+    func testTheChargeOrderIsPutIntoWords() throws {
+        func summary(_ json: String) throws -> String? {
+            try StreamDecoder.makeJSONDecoder().decode(
+                ChargeOrderDetails.self, from: Data(json.utf8)
+            ).summary
+        }
+        XCTAssertEqual(try summary(#"{"ev_priority": "battery", "first": "battery"}"#), "battery first")
+        XCTAssertEqual(
+            try summary(#"{"ev_priority": "ev", "battery_first_until_percent": 80, "first": "ev"}"#),
+            "car first"
+        )
+        XCTAssertEqual(
+            try summary(#"{"ev_priority": "battery", "battery_first_until_percent": 80, "first": "ev"}"#),
+            "car first, battery reached 80%"
+        )
+        XCTAssertEqual(
+            try summary(#"{"ev_priority": "balanced", "ev_share_percent": 50, "first": "shared"}"#),
+            "car's share 50%"
+        )
+        // Nothing to add to the order itself: the older words stand.
+        XCTAssertNil(try summary(#"{"ev_priority": "balanced", "ev_share_percent": 0, "first": "shared"}"#))
+        XCTAssertNil(try summary("{}"))
     }
 
     private func schedule(_ json: String) throws -> OctopusScheduleDetails {

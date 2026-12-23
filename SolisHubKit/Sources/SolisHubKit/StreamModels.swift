@@ -84,14 +84,17 @@ public struct VoltageControlDetails: Decodable, Sendable {
     public var recentEvents: [VoltageControlEvent]?
     public let dailySummary: VoltageControlDailySummary?
     public let recoveryNote: String?
-    /// All three are nil unless --hypervolt-enable is on: which controllable
-    /// load ("battery", "ev" or "balanced") is backed off first, whether a
-    /// car is confirmed charging right now, and the EV actuator's own
-    /// diagnostics. An older poller without Hypervolt support omits all
-    /// three, which decodes the same way as Hypervolt simply being disabled.
+    /// All three are nil unless --hypervolt-enable is on: the chosen charge
+    /// order ("battery", "ev" or "balanced"), whether a car is confirmed
+    /// charging right now, and the EV actuator's own diagnostics. An older
+    /// poller without Hypervolt support omits all three, which decodes the same
+    /// way as Hypervolt simply being disabled.
     public let evPriority: String?
     public let evCharging: Bool?
     public let hypervoltActuator: HypervoltActuatorDetails?
+    /// The order with its refinements, and who is first now. Nil without
+    /// Hypervolt, or from a poller that predates them.
+    public let chargeOrder: ChargeOrderDetails?
     /// Whether the EV charger's tighter band governed the last sample, and
     /// the band itself. Nil only from a poller older than the Octopus
     /// integration.
@@ -102,10 +105,47 @@ public struct VoltageControlDetails: Decodable, Sendable {
     /// active window changes; StreamStateMerger carries the last one forward.
     public var octopusSchedule: OctopusScheduleDetails?
     /// The controller's effective settings. Sent in the first sample of a run
-    /// only, so StreamStateMerger carries it forward; a client that does not run
-    /// the poller shows these read-only. Nil from a poller that predates the
-    /// field being decoded, or before the first sample of a run.
+    /// and again when one changes while it runs, so StreamStateMerger carries
+    /// it forward; a client that does not run the poller shows these read-only.
+    /// Nil from a poller that predates the field being decoded, or before the
+    /// first sample of a run.
     public var configuration: VoltageControlConfiguration?
+}
+
+/// Who gets the grid power left after the house, as the poller is running it.
+///
+/// Every field is optional: this is display-only, and a poller that drops one
+/// must not stop the whole sample decoding.
+public struct ChargeOrderDetails: Decodable, Sendable, Equatable {
+    public let evPriority: String?
+    public let batteryFirstKw: Double?
+    public let batteryFirstUntilPercent: Int?
+    public let evFirstKw: Double?
+    public let evSharePercent: Int?
+    /// "battery", "ev" or "shared": who is first now, which is not always the
+    /// chosen order. The car comes first once the battery reaches its level.
+    public let first: String?
+
+    /// A few words for a status line, or nil when this says nothing the chosen
+    /// order alone does not.
+    public var summary: String? {
+        switch first {
+        case "battery":
+            return "battery first"
+        case "ev":
+            guard evPriority == "battery", let level = batteryFirstUntilPercent else {
+                return "car first"
+            }
+            return "car first, battery reached \(level)%"
+        case "shared":
+            guard let share = evSharePercent, share != ChargeOrderSettings.noSharePercent else {
+                return nil
+            }
+            return "car's share \(share)%"
+        default:
+            return nil
+        }
+    }
 }
 
 /// The poller's effective control settings, as sent in `configuration`.

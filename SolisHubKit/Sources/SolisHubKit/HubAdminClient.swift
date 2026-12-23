@@ -30,6 +30,29 @@ public struct HubControlSettings: Codable, Sendable, Equatable {
     public var hypervoltEnabled: Bool
     public var evPriority: String
     public var octopusEnabled: Bool
+    /// The four below are nil from a hub that does not know them, and are then
+    /// left out of what is sent back: such a hub refuses a key it does not know.
+    /// See ChargeOrderSettings for what each means.
+    public var batteryFirstKw: Double?
+    public var batteryFirstUntilPercent: Int?
+    public var evFirstKw: Double?
+    public var evSharePercent: Int?
+    /// What each charge order switch goes back to. A form's memory, so it is
+    /// not on the wire and does not make two settings differ.
+    public var chargeOrderFigures = ChargeOrderFigures()
+
+    /// Every setting on the wire, which is all but `chargeOrderFigures`.
+    private enum CodingKeys: String, CodingKey {
+        case dynamicVoltageEnabled, dynamicImportEnabled, dynamicExportEnabled
+        case minimumVoltage, maximumVoltage, voltageSafetyMargin, voltageDeadband
+        case maximumImportKw, importHeadroomKw
+        case exportHeadroomKw, maximumExportKw, siteExportPermissionKw
+        case increaseStepW, reductionStepW, nearLimitReductionW, emergencyReductionW
+        case controlSettleTime, controlActivationDelay, controlDeactivationDelay
+        case importActivationKw, exportActivationKw, minimumWriteInterval
+        case hypervoltEnabled, evPriority, octopusEnabled
+        case batteryFirstKw, batteryFirstUntilPercent, evFirstKw, evSharePercent
+    }
 
     public init(
         dynamicVoltageEnabled: Bool,
@@ -56,7 +79,11 @@ public struct HubControlSettings: Codable, Sendable, Equatable {
         minimumWriteInterval: Double,
         hypervoltEnabled: Bool,
         evPriority: String,
-        octopusEnabled: Bool
+        octopusEnabled: Bool,
+        batteryFirstKw: Double? = nil,
+        batteryFirstUntilPercent: Int? = nil,
+        evFirstKw: Double? = nil,
+        evSharePercent: Int? = nil
     ) {
         self.dynamicVoltageEnabled = dynamicVoltageEnabled
         self.dynamicImportEnabled = dynamicImportEnabled
@@ -83,6 +110,10 @@ public struct HubControlSettings: Codable, Sendable, Equatable {
         self.hypervoltEnabled = hypervoltEnabled
         self.evPriority = evPriority
         self.octopusEnabled = octopusEnabled
+        self.batteryFirstKw = batteryFirstKw
+        self.batteryFirstUntilPercent = batteryFirstUntilPercent
+        self.evFirstKw = evFirstKw
+        self.evSharePercent = evSharePercent
     }
 }
 
@@ -107,10 +138,14 @@ public struct HubSettingsState: Decodable, Sendable, Equatable {
     public let hypervolt: HubHypervoltAccount
     public let octopus: HubOctopusAccount
     /// Whether the change restarted the hub's poller; absent on a plain GET.
-    /// False does not mean nothing changed: a running poller takes an EV
-    /// priority change without a restart, and with voltage control off a
-    /// change is saved for when it is next on.
+    /// False does not mean nothing changed: a running poller takes some
+    /// changes without a restart, and with voltage control off a change is
+    /// saved for when it is next on.
     public let restarted: Bool?
+    /// The settings, by their names on the wire, that the hub's running poller
+    /// takes without a restart: empty when the hub cannot tell, nil from a hub
+    /// too old to say.
+    public let liveSettings: [String]?
     /// The login command's own confirmation, after a sign-in.
     public let message: String?
 
@@ -152,8 +187,9 @@ public struct HubAdminClient: Sendable {
         try await Self.translating { try await core.get("/v1/settings", as: HubSettingsState.self) }
     }
 
-    /// Saves the settings and, when they differ from what is running, restarts
-    /// the hub's poller, which restores the inverter's limits on its way out.
+    /// Saves the settings. A change outside `HubSettingsState.liveSettings`
+    /// restarts the hub's poller, which restores the inverter's limits on its
+    /// way out.
     public func save(_ settings: HubControlSettings) async throws -> HubSettingsState {
         try await Self.translating {
             try await core.send("PUT", "/v1/settings", body: settings, as: HubSettingsState.self)

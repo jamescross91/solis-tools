@@ -72,12 +72,16 @@ that the loop never waits for the cloud.
 
 `voltage_control.py` stays transport-independent: it gained EV configuration
 fields, a `_voltage_bounds()` resolver that tightens the operating band while
-the car is charging, and `allocate_import_step`, a pure function that decides
-how a change in import headroom splits between the battery and the car
-according to `--ev-priority`. `VoltageControlRuntime` composes the existing
-Solis import/export actuators with a new `HypervoltCurrentActuator`, calling
-`allocate_import_step` as a post-processing step on the controller's existing
-decision rather than changing how that decision is made. A failed Hypervolt
+the car is charging, and two pieces that decide who gets the grid power.
+`allocate_import_step` is a pure function that splits a cut to the import limit
+between the battery and the car. `ChargeSharing` works out, between cuts, the
+current that gives the car its part under `--ev-priority` and its refinements;
+it reads measurements and writes nothing. `VoltageControlRuntime` composes the
+existing Solis import/export actuators with a `HypervoltCurrentActuator` and
+applies both as a post-processing step on the controller's existing decision
+rather than changing how that decision is made. The controller reads none of
+the charge order, so changing it on the running poller (`charge-order` on
+stdin) cannot reach the voltage protection. A failed Hypervolt
 command falls back to the controller's original, un-reallocated decision, so
 battery regulation never depends on the Hypervolt cloud link being up.
 
@@ -215,8 +219,9 @@ and must not be run against a logger limited to one session.
 Stream framing and JSON decoding run outside the main actor. If several complete
 frames arrive together, only the newest is delivered to the presentation layer;
 the Python process has already evaluated every sample for control purposes.
-The control section of a sample carries its configuration once per run and its
-event log only when the log changes; `MonitorStore.receive` carries the last
+The control section of a sample carries its configuration once per run, again
+after a live change of the charge order, and its event log only when the log
+changes; `MonitorStore.receive` carries the last
 event list forward so views never see the gap.
 
 In Direct mode `PollerProcessSource` owns the child process: it locates the
@@ -440,7 +445,7 @@ validated again.
 
 `test_simulated_plant.py` runs `main()` against a simulated house and checks
 these promises over seeded random runs of slow, lost and refused replies, kills,
-clock steps and changes in the Solis app.
+clock steps, changes in the Solis app and live changes of the charge order.
 
 ### Import demand
 
@@ -491,6 +496,7 @@ See [releasing.md](releasing.md).
 | Decoders, recorder, sparkline | `test_solis_poll.py`, with a fake client |
 | Control, freshness, write recovery, ownership and history | `test_voltage_control.py`, deterministic samples and fake clients |
 | Who owns a limit, whatever goes wrong | `test_simulated_plant.py`, the real `main()` over a virtual clock and a simulated house |
+| Who gets the grid power, and that no setting weakens a cut | `test_charge_order.py`, the rule alone and `main()` in the same simulated house |
 | Poll loop, reconnect, CLI, recording | `test_end_to_end.py`, real subprocess against `fake_inverter.py` |
 | Python/Swift contract | `SolisHubKit/Tests/`, `SolisMenuBar/Tests/SolisMenuBarTests/` |
 

@@ -23,7 +23,7 @@ struct DashboardView: View {
     /// The Direct settings in the form. Stored, and so used, only by "Save and
     /// connect": the next launch reads whatever is stored, so an edit left
     /// behind must not get that far.
-    @State private var draft = MonitorConfiguration.form()
+    @State private var form = DirectForm()
     /// The mode chosen in the settings form. The active mode only changes when
     /// the person applies it, because changing it stops the current source.
     @State private var pendingMode: ConnectionMode = .direct
@@ -100,12 +100,12 @@ struct DashboardView: View {
         // Closing the settings discards what was not saved, and opening them
         // starts from what was.
         .onChange(of: showingSettings) { _ in
-            draft = MonitorConfiguration.form()
+            form = DirectForm()
         }
         // The Hub form saves this one at once; do not put the old value back
         // when the Direct form is saved after it.
         .onChange(of: pvEnabled) { shown in
-            draft.pvEnabled = shown
+            form.draft.pvEnabled = shown
         }
         // "Switch to Hub" from a banner changes the mode while the settings
         // form may be open on the other one.
@@ -129,6 +129,10 @@ struct DashboardView: View {
     private var isDisconnected: Bool {
         let disconnected: Bool = monitor.isDisconnected
         return disconnected
+    }
+
+    private var draft: MonitorConfiguration {
+        form.draft
     }
 
     private var needsSetup: Bool {
@@ -585,7 +589,7 @@ struct DashboardView: View {
         // Swift type checker and failed the build.
         var parts: [String] = []
         parts.append("EV charging: " + (control.evCharging == true ? "yes" : "no"))
-        parts.append("protecting " + evPriorityLabel(control.evPriority))
+        parts.append(Self.chargeOrderLabel(control.chargeOrder, priority: control.evPriority))
         if let drawn = hypervolt.measuredCurrentA {
             parts.append(String(format: "%.1f A drawn", drawn))
         }
@@ -593,7 +597,15 @@ struct DashboardView: View {
         return parts.joined(separator: " · ")
     }
 
-    private func evPriorityLabel(_ priority: String?) -> String {
+    /// Who is first now, or from a poller that does not say, what was chosen.
+    static func chargeOrderLabel(_ order: ChargeOrderDetails?, priority: String?) -> String {
+        if let summary = order?.summary {
+            return summary
+        }
+        return "protecting " + evPriorityLabel(priority)
+    }
+
+    private static func evPriorityLabel(_ priority: String?) -> String {
         switch priority {
         case "battery": "battery charging"
         case "ev": "EV charging"
@@ -803,94 +815,43 @@ struct DashboardView: View {
             Text("Connection")
                 .font(.headline)
             LabeledContent("Logger IP") {
-                TextField("192.168.1.57", text: $draft.host)
+                TextField("192.168.1.57", text: $form.draft.host)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 190)
             }
             HStack {
-                LabeledContent("Port") {
-                    TextField("502", value: $draft.port, format: .number)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 70)
-                }
+                connection("Port", $form.draft.port, width: 70)
                 Spacer()
-                LabeledContent("Slave") {
-                    TextField("1", value: $draft.slave, format: .number)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 55)
-                }
+                connection("Slave", $form.draft.slave, width: 55)
             }
 
             Divider()
             Text("Polling and scale")
                 .font(.headline)
-            LabeledContent("Refresh") {
-                TextField("1.0", value: $draft.interval, format: .number)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 70)
-                Text("seconds").foregroundStyle(.secondary)
-            }
-            LabeledContent("Status refresh") {
-                TextField("10", value: $draft.slowInterval, format: .number)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 70)
-                Text("seconds").foregroundStyle(.secondary)
-            }
-            LabeledContent("Idle refresh") {
-                TextField("5", value: $draft.idleInterval, format: .number)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 70)
-                Text("seconds, while closed and idle").foregroundStyle(.secondary)
-            }
-            LabeledContent("Inverter maximum") {
-                TextField("10", value: $draft.inverterMaxKw, format: .number)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 70)
-                Text("kW").foregroundStyle(.secondary)
-            }
-            LabeledContent("Grid maximum") {
-                TextField("23", value: $draft.gridMaxKw, format: .number)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 70)
-                Text("kW").foregroundStyle(.secondary)
-            }
-            Toggle("Enable PV registers", isOn: $draft.pvEnabled)
+            connection("Refresh", $form.draft.interval, unit: "seconds")
+            connection("Status refresh", $form.draft.slowInterval, unit: "seconds")
+            connection("Idle refresh", $form.draft.idleInterval, unit: "seconds, while closed and idle")
+            connection("Inverter maximum", $form.draft.inverterMaxKw, unit: "kW")
+            connection("Grid maximum", $form.draft.gridMaxKw, unit: "kW")
+            Toggle("Enable PV registers", isOn: $form.draft.pvEnabled)
 
             Divider()
             Text("Dynamic grid voltage control")
                 .font(.headline)
-            Toggle("Enable dynamic control", isOn: $draft.dynamicVoltageEnabled)
-            Toggle("Enable import regulation", isOn: $draft.dynamicImportEnabled)
+            Toggle("Enable dynamic control", isOn: $form.draft.dynamicVoltageEnabled)
+            Toggle("Enable import regulation", isOn: $form.draft.dynamicImportEnabled)
                 .disabled(!draft.dynamicVoltageEnabled)
-            Toggle("Enable export regulation", isOn: $draft.dynamicExportEnabled)
+            Toggle("Enable export regulation", isOn: $form.draft.dynamicExportEnabled)
                 .disabled(!exportMaySwitch)
             Text(exportValidationMessage)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Group {
-                numericSetting("Minimum voltage", value: $draft.minimumVoltage, unit: "V")
-                numericSetting("Maximum voltage", value: $draft.maximumVoltage, unit: "V")
-                numericSetting("Maximum import", value: $draft.maximumImportKw, unit: "kW")
-                numericSetting("Import demand headroom", value: $draft.importHeadroomKw, unit: "kW")
-                numericSetting("Maximum export (inverter rating)", value: $draft.maximumExportKw, unit: "kW")
-                numericSetting("Export headroom above real export", value: $draft.exportHeadroomKw, unit: "kW")
-                numericSetting("Site export permission", value: $draft.siteExportPermissionKw, unit: "kW")
-            }
-            .disabled(!draft.dynamicVoltageEnabled)
-            DisclosureGroup("Advanced control behaviour") {
+            directLimits
+                .disabled(!draft.dynamicVoltageEnabled)
+            DisclosureGroup("Advanced control behaviour", isExpanded: $form.showsAdvanced) {
                 VStack(spacing: 8) {
-                    numericSetting("Safety margin", value: $draft.voltageSafetyMargin, unit: "V")
-                    numericSetting("Deadband", value: $draft.voltageDeadband, unit: "V")
-                    integerSetting("Increase step", value: $draft.increaseStepW, unit: "W")
-                    integerSetting("Reduction step", value: $draft.reductionStepW, unit: "W")
-                    integerSetting("Near-limit reduction", value: $draft.nearLimitReductionW, unit: "W")
-                    integerSetting("Emergency reduction", value: $draft.emergencyReductionW, unit: "W")
-                    numericSetting("Settle time", value: $draft.controlSettleTime, unit: "s")
-                    numericSetting("Activation delay", value: $draft.controlActivationDelay, unit: "s")
-                    numericSetting("Deactivation delay", value: $draft.controlDeactivationDelay, unit: "s")
-                    numericSetting("Import activation", value: $draft.importActivationKw, unit: "kW")
-                    numericSetting("Export activation", value: $draft.exportActivationKw, unit: "kW")
-                    numericSetting("Minimum write interval", value: $draft.minimumWriteInterval, unit: "s")
+                    directSteps
+                    directTimes
                 }
                 .padding(.top, 6)
             }
@@ -899,16 +860,16 @@ struct DashboardView: View {
             Divider()
             Text("Hypervolt EV charger priority")
                 .font(.headline)
-            Toggle("Arbitrate priority with a Hypervolt charger", isOn: $draft.hypervoltEnabled)
+            Toggle("Arbitrate priority with a Hypervolt charger", isOn: $form.draft.hypervoltEnabled)
                 .disabled(!draft.dynamicVoltageEnabled)
-            Picker("Protect", selection: $draft.evPriority) {
-                Text("Battery charging").tag("battery")
-                Text("EV charging").tag("ev")
-                Text("Balanced").tag("balanced")
-            }
-            .disabled(!draft.dynamicVoltageEnabled || !draft.hypervoltEnabled)
+            ChargeOrderForm(
+                order: $form.draft.chargeOrder,
+                saved: form.saved.chargeOrder,
+                entries: $form.entries
+            )
+            .disabled(!form.chargeOrderInUse)
             LabeledContent("Credentials file") {
-                TextField("default: state directory/hypervolt.json", text: $draft.hypervoltCredentialsPath)
+                TextField("default: state directory/hypervolt.json", text: $form.draft.hypervoltCredentialsPath)
                     .textFieldStyle(.roundedBorder)
             }
             .disabled(!draft.dynamicVoltageEnabled || !draft.hypervoltEnabled)
@@ -920,20 +881,14 @@ struct DashboardView: View {
                 hypervoltSignIn
                     .disabled(!draft.dynamicVoltageEnabled || !draft.hypervoltEnabled)
             }
-            Text(
-                "Whichever side is not protected is trimmed first to hold voltage, then "
-                    + "restored first once headroom returns."
-            )
-            .font(.caption)
-            .foregroundStyle(.secondary)
 
             Divider()
             Text("Intelligent Octopus charge windows")
                 .font(.headline)
-            Toggle("Hold the EV charger's voltage limits during planned charges", isOn: $draft.octopusEnabled)
+            Toggle("Hold the EV charger's voltage limits during planned charges", isOn: $form.draft.octopusEnabled)
                 .disabled(!draft.dynamicVoltageEnabled)
             LabeledContent("Credentials file") {
-                TextField("default: state directory/octopus.json", text: $draft.octopusCredentialsPath)
+                TextField("default: state directory/octopus.json", text: $form.draft.octopusCredentialsPath)
                     .textFieldStyle(.roundedBorder)
             }
             .disabled(!draft.dynamicVoltageEnabled || !draft.octopusEnabled)
@@ -955,6 +910,7 @@ struct DashboardView: View {
             Divider()
             menuBarMetricsSettings
 
+            FormProblem(text: form.problem)
             HStack {
                 Button("Save and connect") {
                     if isHubMode {
@@ -967,11 +923,7 @@ struct DashboardView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(
-                    draft.host.trimmingCharacters(in: .whitespaces).isEmpty
-                        || draft.minimumVoltage >= draft.maximumVoltage
-                        || draft.minimumWriteInterval < 5
-                )
+                .disabled(!form.canBeSaved)
                 if monitor.isRunning {
                     Button("Disconnect") {
                         monitor.disconnect()
@@ -982,6 +934,65 @@ struct DashboardView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+    }
+
+    // Apart from the form, which is already as much as the type checker should
+    // be given at once.
+
+    private var directLimits: some View {
+        Group {
+            limit("Minimum voltage", $form.draft.minimumVoltage, unit: "V")
+            limit("Maximum voltage", $form.draft.maximumVoltage, unit: "V")
+            limit("Maximum import", $form.draft.maximumImportKw, unit: "kW")
+            limit("Import demand headroom", $form.draft.importHeadroomKw, unit: "kW")
+            limit("Maximum export (inverter rating)", $form.draft.maximumExportKw, unit: "kW")
+            limit("Export headroom above real export", $form.draft.exportHeadroomKw, unit: "kW")
+            limit("Site export permission", $form.draft.siteExportPermissionKw, unit: "kW")
+        }
+    }
+
+    private var directSteps: some View {
+        Group {
+            advanced("Safety margin", $form.draft.voltageSafetyMargin, unit: "V")
+            advanced("Deadband", $form.draft.voltageDeadband, unit: "V")
+            advanced("Increase step", $form.draft.increaseStepW)
+            advanced("Reduction step", $form.draft.reductionStepW)
+            advanced("Near-limit reduction", $form.draft.nearLimitReductionW)
+            advanced("Emergency reduction", $form.draft.emergencyReductionW)
+        }
+    }
+
+    private var directTimes: some View {
+        Group {
+            advanced("Settle time", $form.draft.controlSettleTime, unit: "s")
+            advanced("Activation delay", $form.draft.controlActivationDelay, unit: "s")
+            advanced("Deactivation delay", $form.draft.controlDeactivationDelay, unit: "s")
+            advanced("Import activation", $form.draft.importActivationKw, unit: "kW")
+            advanced("Export activation", $form.draft.exportActivationKw, unit: "kW")
+            advanced("Minimum write interval", $form.draft.minimumWriteInterval, unit: "s")
+        }
+    }
+
+    private func connection(_ label: String, _ value: Binding<Double>, unit: String) -> FigureRow {
+        FigureRow(label, value, unit: unit, in: .connection, entries: $form.entries, width: 70)
+    }
+
+    /// The port and slave, which have no unit.
+    private func connection(_ label: String, _ value: Binding<Int>, width: CGFloat) -> FigureRow {
+        FigureRow(label, value, unit: "", in: .connection, entries: $form.entries, width: width)
+    }
+
+    private func limit(_ label: String, _ value: Binding<Double>, unit: String) -> FigureRow {
+        FigureRow(label, value, unit: unit, in: .limits, entries: $form.entries)
+    }
+
+    private func advanced(_ label: String, _ value: Binding<Double>, unit: String) -> FigureRow {
+        FigureRow(label, value, unit: unit, in: .advanced, entries: $form.entries)
+    }
+
+    /// The steps, which are all in whole watts.
+    private func advanced(_ label: String, _ value: Binding<Int>) -> FigureRow {
+        FigureRow(label, value, unit: "W", in: .advanced, entries: $form.entries)
     }
 
     private var octopusCredentialsResolvedPath: String {
@@ -1145,32 +1156,6 @@ struct DashboardView: View {
             credentialsPath: hypervoltCredentialsResolvedPath
         )
         hypervoltPassword = ""
-    }
-
-    private func numericSetting(
-        _ label: String,
-        value: Binding<Double>,
-        unit: String
-    ) -> some View {
-        LabeledContent(label) {
-            TextField(label, value: value, format: .number)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 75)
-            Text(unit).foregroundStyle(.secondary)
-        }
-    }
-
-    private func integerSetting(
-        _ label: String,
-        value: Binding<Int>,
-        unit: String
-    ) -> some View {
-        LabeledContent(label) {
-            TextField(label, value: value, format: .number)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 75)
-            Text(unit).foregroundStyle(.secondary)
-        }
     }
 
     private var footer: some View {

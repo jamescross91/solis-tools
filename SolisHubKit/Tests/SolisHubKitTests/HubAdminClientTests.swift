@@ -83,6 +83,65 @@ final class HubAdminClientTests: XCTestCase {
         XCTAssertEqual(body["near_limit_reduction_w"] as? Int, 1000)
     }
 
+    /// The refinements an older hub does not know, and refuses if it is sent them.
+    private static let refinements: Set<String> = [
+        "battery_first_kw", "battery_first_until_percent", "ev_first_kw", "ev_share_percent",
+    ]
+
+    private func body(ofSaving settings: HubControlSettings) async throws -> [String: Any] {
+        let transport = RecordingHTTPTransport(body: Self.stateJSON)
+        _ = try await HubAdminClient(endpoint: endpoint, auth: auth, transport: transport).save(settings)
+        let sent = try XCTUnwrap(transport.recorded.first?.httpBody)
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: sent) as? [String: Any])
+    }
+
+    func testAnOlderHubIsNeverSentASettingItDoesNotKnow() async throws {
+        let state = try StreamDecoder.makeJSONDecoder().decode(
+            HubSettingsState.self, from: Data(Self.stateJSON.utf8)
+        )
+        XCTAssertNil(state.settings.batteryFirstKw)
+        XCTAssertNil(state.settings.batteryFirstUntilPercent)
+        XCTAssertNil(state.settings.evFirstKw)
+        XCTAssertNil(state.settings.evSharePercent)
+        XCTAssertNil(state.liveSettings)
+
+        // Whatever is done in a form that such a hub's settings filled.
+        var settings = state.settings
+        settings.chargeOrder.choose("balanced", saved: state.settings.chargeOrder)
+        settings.chargeOrder.hasBatteryLimit = true
+        settings.chargeOrder.hasBatteryLevel = true
+        settings.chargeOrder.hasCarLimit = true
+        settings.chargeOrder.hasShare = true
+        let sent = try await body(ofSaving: settings)
+        XCTAssertEqual(sent["ev_priority"] as? String, "balanced")
+        XCTAssertEqual(Self.refinements.intersection(sent.keys), [])
+    }
+
+    func testTheRefinementsRoundTripWithANewerHub() async throws {
+        let json = Self.stateJSON.replacingOccurrences(
+            of: "\"ev_priority\": \"ev\",",
+            with: """
+                "ev_priority": "ev", "battery_first_kw": 3.5, "battery_first_until_percent": 80,
+                "ev_first_kw": 0, "ev_share_percent": 40,
+                """
+        ).replacingOccurrences(
+            of: "\"source\":", with: "\"live_settings\": [\"ev_priority\", \"ev_first_kw\"], \"source\":"
+        )
+        let state = try StreamDecoder.makeJSONDecoder().decode(HubSettingsState.self, from: Data(json.utf8))
+        XCTAssertEqual(state.settings.batteryFirstKw, 3.5)
+        XCTAssertEqual(state.settings.batteryFirstUntilPercent, 80)
+        XCTAssertEqual(state.settings.evFirstKw, 0)
+        XCTAssertEqual(state.settings.evSharePercent, 40)
+        XCTAssertEqual(state.liveSettings, ["ev_priority", "ev_first_kw"])
+
+        let sent = try await body(ofSaving: state.settings)
+        XCTAssertEqual(sent["battery_first_kw"] as? Double, 3.5)
+        XCTAssertEqual(sent["battery_first_until_percent"] as? Int, 80)
+        // Off is said, not left out: leaving it out keeps what the hub has.
+        XCTAssertEqual(sent["ev_first_kw"] as? Double, 0)
+        XCTAssertEqual(sent["ev_share_percent"] as? Int, 40)
+    }
+
     func testSignInPutsTheSecretInTheBodyOnly() async throws {
         let transport = RecordingHTTPTransport(body: Self.stateJSON)
         let client = HubAdminClient(endpoint: endpoint, auth: auth, transport: transport)

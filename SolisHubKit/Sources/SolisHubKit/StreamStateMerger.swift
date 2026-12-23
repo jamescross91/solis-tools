@@ -4,10 +4,10 @@ import Foundation
 ///
 /// The poller sends the event log only when it changes, the Octopus plan only
 /// when it changes, and the controller configuration in the first sample of a
-/// run. Every consumer wants a complete picture on every sample, so this
-/// carries the last value forward. The menu bar's direct mode and its hub mode
-/// share this one implementation, which is what keeps their dashboards
-/// identical.
+/// run and after a change made while it runs. Every consumer wants a complete
+/// picture on every sample, so this carries the last value forward. The menu
+/// bar's direct mode and its hub mode share this one implementation, which is
+/// what keeps their dashboards identical.
 public struct StreamStateMerger: Sendable {
     private var retainedEvents: [VoltageControlEvent] = []
     private var retainedOctopusSchedule: OctopusScheduleDetails?

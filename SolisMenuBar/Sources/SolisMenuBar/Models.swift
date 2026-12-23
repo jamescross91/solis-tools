@@ -206,6 +206,12 @@ struct MonitorConfiguration: Equatable, Sendable {
     var minimumWriteInterval: Double
     var hypervoltEnabled: Bool
     var evPriority: String
+    var batteryFirstKw: Double = ChargeOrderSettings.noLimitKw
+    var batteryFirstUntilPercent: Int = ChargeOrderSettings.alwaysPercent
+    var evFirstKw: Double = ChargeOrderSettings.noLimitKw
+    var evSharePercent: Int = ChargeOrderSettings.noSharePercent
+    /// What each charge order switch goes back to: the form's memory, not stored.
+    var chargeOrderFigures = ChargeOrderFigures()
     /// Empty means the poller's own default, <state dir>/hypervolt.json,
     /// written once by hypervolt-login.
     var hypervoltCredentialsPath: String
@@ -244,6 +250,25 @@ struct MonitorConfiguration: Equatable, Sendable {
         let host = (defaults.string(forKey: "host") ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let interval = max(0.5, defaults.object(forKey: "pollInterval") as? Double ?? 2)
+        // Worked out here, not in the call below, which is already as much as the
+        // type checker should be given at once.
+        let batteryFirstKw: Double = clamped(
+            defaults.object(forKey: "batteryFirstKw") as? Double,
+            to: ChargeOrderSettings.batteryFirstKwRange, unset: ChargeOrderSettings.noLimitKw
+        )
+        let batteryFirstUntilPercent: Int = clamped(
+            defaults.object(forKey: "batteryFirstUntilPercent") as? Int,
+            to: ChargeOrderSettings.batteryFirstUntilPercentRange,
+            unset: ChargeOrderSettings.alwaysPercent
+        )
+        let evFirstKw: Double = clamped(
+            defaults.object(forKey: "evFirstKw") as? Double,
+            to: ChargeOrderSettings.evFirstKwRange, unset: ChargeOrderSettings.noLimitKw
+        )
+        let evSharePercent: Int = clamped(
+            defaults.object(forKey: "evSharePercent") as? Int,
+            to: ChargeOrderSettings.evSharePercentRange, unset: ChargeOrderSettings.noSharePercent
+        )
         return MonitorConfiguration(
             host: host,
             port: defaults.object(forKey: "port") as? Int ?? 502,
@@ -283,12 +308,45 @@ struct MonitorConfiguration: Equatable, Sendable {
             minimumWriteInterval: max(5, defaults.object(forKey: "minimumWriteInterval") as? Double ?? 5),
             hypervoltEnabled: defaults.bool(forKey: "hypervoltEnabled"),
             evPriority: defaults.string(forKey: "evPriority") ?? "battery",
+            batteryFirstKw: batteryFirstKw,
+            batteryFirstUntilPercent: batteryFirstUntilPercent,
+            evFirstKw: evFirstKw,
+            evSharePercent: evSharePercent,
             hypervoltCredentialsPath: defaults.string(forKey: "hypervoltCredentialsPath") ?? "",
             octopusEnabled: defaults.bool(forKey: "octopusEnabled"),
             octopusCredentialsPath: defaults.string(forKey: "octopusCredentialsPath") ?? ""
         )
     }
 
+    /// `unset` is outside some of the ranges, so it is never clamped into one.
+    private static func clamped<Value: Comparable>(
+        _ stored: Value?, to range: ClosedRange<Value>, unset: Value
+    ) -> Value {
+        guard let stored, stored != unset else { return unset }
+        return min(range.upperBound, max(range.lowerBound, stored))
+    }
+
+    /// The five charge order settings as one value, for the form to edit.
+    var chargeOrder: ChargeOrderSettings {
+        get {
+            ChargeOrderSettings(
+                evPriority: evPriority,
+                batteryFirstKw: batteryFirstKw,
+                batteryFirstUntilPercent: batteryFirstUntilPercent,
+                evFirstKw: evFirstKw,
+                evSharePercent: evSharePercent,
+                lastFigures: chargeOrderFigures
+            )
+        }
+        set {
+            evPriority = newValue.evPriority
+            batteryFirstKw = newValue.batteryFirstKw ?? batteryFirstKw
+            batteryFirstUntilPercent = newValue.batteryFirstUntilPercent ?? batteryFirstUntilPercent
+            evFirstKw = newValue.evFirstKw ?? evFirstKw
+            evSharePercent = newValue.evSharePercent ?? evSharePercent
+            chargeOrderFigures = newValue.lastFigures
+        }
+    }
 
     /// Stores what the form holds, under the keys `form` reads.
     func save(_ defaults: UserDefaults = .standard) {
@@ -325,6 +383,10 @@ struct MonitorConfiguration: Equatable, Sendable {
         defaults.set(minimumWriteInterval, forKey: "minimumWriteInterval")
         defaults.set(hypervoltEnabled, forKey: "hypervoltEnabled")
         defaults.set(evPriority, forKey: "evPriority")
+        defaults.set(batteryFirstKw, forKey: "batteryFirstKw")
+        defaults.set(batteryFirstUntilPercent, forKey: "batteryFirstUntilPercent")
+        defaults.set(evFirstKw, forKey: "evFirstKw")
+        defaults.set(evSharePercent, forKey: "evSharePercent")
         defaults.set(hypervoltCredentialsPath, forKey: "hypervoltCredentialsPath")
         defaults.set(octopusEnabled, forKey: "octopusEnabled")
         defaults.set(octopusCredentialsPath, forKey: "octopusCredentialsPath")

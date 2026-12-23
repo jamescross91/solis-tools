@@ -24,8 +24,8 @@ struct HubAdminTarget: Equatable {
 /// from and written to the hub's /v1/settings API.
 ///
 /// Edits are made to a draft and sent only when the person applies them,
-/// because applying restarts the hub's poller: it restores the inverter's
-/// limits first, then starts again with the new settings.
+/// because applying most of them restarts the hub's poller: it restores the
+/// inverter's limits first, then starts again with the new settings.
 ///
 /// Everything here belongs to the hub it was loaded from. When the address or
 /// token in the form changes, it is all dropped and read again, and nothing is
@@ -53,7 +53,21 @@ final class HubControlModel: ObservableObject {
     @Published private(set) var loadState: LoadState = .idle
     /// What the hub last reported, settings and sign-ins alike.
     @Published private(set) var state: HubSettingsState?
-    @Published var draft: HubControlSettings = .placeholder
+    @Published var draft: HubControlSettings = .placeholder {
+        didSet { draftChanged() }
+    }
+    /// What is typed in the form's number fields.
+    @Published var entries = FigureEntries()
+    /// Whether the advanced settings are open.
+    @Published var showsAdvanced = false {
+        didSet { entries.setUsable(usableFigures) }
+    }
+    /// The hub did not answer when it was read again before applying.
+    @Published private var couldNotReadAgain = false
+    /// Says that the hub's settings turned out to have been changed elsewhere
+    /// and the edit is now on top of those. Nothing is applied until the person
+    /// has seen that and clicked again.
+    @Published private(set) var changedElsewhere: String?
     @Published private(set) var applyState: ActionState = .idle
     @Published private(set) var hypervoltState: ActionState = .idle
     @Published private(set) var octopusState: ActionState = .idle
@@ -68,6 +82,9 @@ final class HubControlModel: ObservableObject {
     private(set) var loadedTarget: HubAdminTarget?
     private var client: HubAdminClient?
     private var generation = 0
+    /// The generation of a save the hub has not answered yet.
+    private var savingGeneration: Int?
+    private var isSaving: Bool { savingGeneration == generation }
     /// The last load was cancelled half way, so it will never report back. The
     /// view cancels one whenever what it follows changes.
     private var loadCancelled = false
@@ -82,12 +99,58 @@ final class HubControlModel: ObservableObject {
         return draft != state.settings
     }
 
-    /// A running poller takes a new EV priority without a restart, from a hub
-    /// and poller recent enough; anything else restarts it.
-    var changesOnlyEVPriority: Bool {
-        guard hasChanges, var settings = state?.settings else { return false }
-        settings.evPriority = draft.evPriority
-        return settings == draft
+    /// How to ask before the draft is applied; nil before anything is loaded.
+    var applyPrompt: HubApplyPrompt? {
+        state?.applyPrompt(for: draft, couldNotReadAgain: couldNotReadAgain)
+    }
+
+    /// What to correct before the draft can be applied, or nil.
+    var problem: String? {
+        if let unread = entries.problem {
+            return unread
+        }
+        guard draft.minimumVoltage < draft.maximumVoltage else {
+            return "The minimum voltage must be below the maximum."
+        }
+        return draft.chargeOrder.problem
+    }
+
+    var canApply: Bool {
+        hasChanges && applyState != .running && problem == nil
+    }
+
+    var canRevert: Bool {
+        (hasChanges || entries.problem != nil) && applyState != .running
+    }
+
+    /// What came of applying, for the form to show. "Saved. In use now." says
+    /// so of what is on screen, so it goes while that is something else.
+    var applyOutcome: ActionState {
+        guard case .succeeded = applyState else { return applyState }
+        return hasChanges || entries.problem != nil ? .idle : applyState
+    }
+
+    private var usableFigures: Set<FigureGroup> {
+        FigureGroup.usable(
+            control: draft.dynamicVoltageEnabled, advanced: showsAdvanced,
+            charger: draft.hypervoltEnabled, order: draft.chargeOrder
+        )
+    }
+
+    private func draftChanged() {
+        var tidied = draft
+        tidied.putBackUnusableFigures(saved: state?.settings)
+        // Only when it differs, or this would call itself for ever.
+        if tidied != draft {
+            draft = tidied
+        }
+        entries.setUsable(usableFigures)
+    }
+
+    /// Replaces the draft and whatever was being typed into it.
+    private func replaceDraft(with settings: HubControlSettings) {
+        entries.clear()
+        draft = settings
     }
 
     var endpointLabel: String? {
@@ -101,7 +164,14 @@ final class HubControlModel: ObservableObject {
 
     /// Follows the form: a different hub drops everything shown for the old one.
     func targetChanged(to target: HubAdminTarget?) async {
-        guard target != loadedTarget || loadState == .idle || target == nil else { return }
+        guard target != loadedTarget || loadState == .idle || target == nil else {
+            // The form is being opened again on what was read before.
+            if loadState == .loaded, applyState != .running {
+                if !hasChanges { changedElsewhere = nil }
+                await readAgain()
+            }
+            return
+        }
         forget()
         await load(from: target)
     }
@@ -144,7 +214,9 @@ final class HubControlModel: ObservableObject {
             self.client = client
             self.state = state
             loadedTarget = target
-            draft = state.settings
+            couldNotReadAgain = false
+            changedElsewhere = nil
+            replaceDraft(with: state.settings)
             applyState = .idle
             loadState = .loaded
         } catch {
@@ -163,7 +235,9 @@ final class HubControlModel: ObservableObject {
         client = nil
         state = nil
         loadedTarget = nil
-        draft = .placeholder
+        couldNotReadAgain = false
+        changedElsewhere = nil
+        replaceDraft(with: .placeholder)
         loadState = .idle
         applyState = .idle
         hypervoltState = .idle
@@ -180,28 +254,99 @@ final class HubControlModel: ObservableObject {
         return client
     }
 
+    /// Shows what the hub says now. An edit is moved onto its settings.
+    private func take(_ later: HubSettingsState) {
+        guard let before = state else { return }
+        let moved = before.movingEdit(draft, onto: later)
+        state = later
+        couldNotReadAgain = false
+        guard later.settings != before.settings else { return }
+        replaceDraft(with: moved.draft)
+        changedElsewhere = moved.notice
+        // What it says was in use may not be any more.
+        if case .succeeded = applyState {
+            applyState = .idle
+        }
+    }
+
+    /// Asks the hub for its settings again, for a form that may have been
+    /// loaded for weeks. False when the hub did not answer.
+    @discardableResult
+    private func readAgain() async -> Bool {
+        guard let client else { return false }
+        let mine = generation
+        let before = state
+        let later = try? await client.settings()
+        // A save or another load knows better, whether or not it is done.
+        guard mine == generation, !isSaving, let state, state.settings == before?.settings else { return true }
+        guard let later else { return false }
+        // And so does a sign-in that finished meanwhile, about the accounts.
+        take(state == before ? later : later.takingLiveSettings(from: state))
+        return true
+    }
+
+    /// How to ask before applying the draft, from what the hub says now, or nil
+    /// when it is not to be applied: there is nothing to apply after all, or
+    /// what was on screen at the click is not what would be sent.
+    func prepareToApply(for target: HubAdminTarget?) async -> HubApplyPrompt? {
+        guard client(for: target, fail: { applyState = .failed($0) }) != nil else { return nil }
+        guard canApply else { return nil }
+        let clicked = draft
+        let mine = generation
+        changedElsewhere = nil
+        applyState = .running
+        let answered = await readAgain()
+        guard mine == generation else { return nil }
+        couldNotReadAgain = !answered
+        applyState = .idle
+        guard changedElsewhere == nil else { return nil }
+        // The fields stay open during the read, and 1 is typed on the way to 12.
+        guard draft == clicked else {
+            applyState = .failed("Not applied: a setting was changed while the hub was being asked. Apply again.")
+            return nil
+        }
+        return canApply ? applyPrompt : nil
+    }
+
     func apply(for target: HubAdminTarget?) async {
         guard let client = client(for: target, fail: { applyState = .failed($0) }) else { return }
+        // Found out since the person was asked, so they have yet to see it.
+        guard changedElsewhere == nil else { return }
+        if let problem {
+            applyState = .failed(problem)
+            return
+        }
         let settings = draft
-        let changed = hasChanges
+        let previous = state?.settings ?? settings
         let mine = generation
+        // A field cleared from here on goes back to the figure being sent. Its
+        // text remembered the one from before, which would come back as an edit.
+        let typed = entries
+        entries.clear()
+        savingGeneration = mine
         applyState = .running
         do {
             let state = try await client.save(settings)
             guard mine == generation else { return }
+            savingGeneration = nil
             self.state = state
-            draft = state.settings
-            applyState = .succeeded(Self.confirmation(state, changed: changed))
+            couldNotReadAgain = false
+            // Anything typed while the hub was answering stays, as an edit.
+            draft = draft.movingEdit(from: settings, onto: state.settings)
+            applyState = .succeeded(state.saveConfirmation(replacing: previous))
         } catch {
             guard mine == generation else { return }
+            savingGeneration = nil
+            entries.putBack(typed)
             applyState = .failed(error.localizedDescription)
         }
     }
 
     func revert() {
         if let state {
-            draft = state.settings
+            replaceDraft(with: state.settings)
         }
+        changedElsewhere = nil
         applyState = .idle
     }
 
@@ -247,22 +392,13 @@ final class HubControlModel: ObservableObject {
         }
     }
 
-    /// A sign-in answers with the whole settings state; only the accounts are
-    /// taken from it, so an unapplied edit in the form is kept.
+    /// A sign-in answers with the whole settings state, as a read does.
     private func accountsChanged(_ updated: HubSettingsState) {
-        let edited = hasChanges ? draft : nil
-        state = updated
-        draft = edited ?? updated.settings
-    }
-
-    private static func confirmation(_ state: HubSettingsState, changed: Bool) -> String {
-        if state.restarted == true {
-            return "Saved. The hub's poller is restoring the inverter's limits and restarting with these settings."
+        if isSaving {
+            state = state?.takingLiveSettings(from: updated)
+        } else {
+            take(updated)
         }
-        // Not "now in use": with voltage control off a change is only saved.
-        return changed
-            ? "Saved. No restart was needed."
-            : "Saved. The hub was already running these settings."
     }
 
     private static func confirmation(_ state: HubSettingsState, service: String) -> String {
@@ -356,12 +492,11 @@ struct HubControlSettingsSection: View {
             titleVisibility: .visible
         ) {
             Button(applyLabel) {
-                let target = hubSettings.adminTarget
-                Task { await model.apply(for: target) }
+                apply()
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(applyWarning)
+            Text(model.applyPrompt?.warning ?? "")
         }
     }
 
@@ -371,18 +506,28 @@ struct HubControlSettingsSection: View {
     }
 
     private var applyLabel: String {
-        let priorityOnly: Bool = model.changesOnlyEVPriority
-        return priorityOnly ? "Apply" : "Apply and restart the hub's poller"
+        let prompt: HubApplyPrompt? = model.applyPrompt
+        return prompt?.label ?? "Apply"
     }
 
-    private var applyWarning: String {
-        let priorityOnly: Bool = model.changesOnlyEVPriority
-        let restart = "The hub's poller stops, restores the inverter's limits, then starts again with "
-            + "these settings. Voltage control pauses for a few seconds while it does."
-        return priorityOnly
-            ? "The hub's poller takes up a new EV priority while it runs. An older one has to restart "
-                + "for it, which pauses voltage control for a few seconds."
-            : restart
+    private func apply() {
+        let target = hubSettings.adminTarget
+        Task { await model.apply(for: target) }
+    }
+
+    /// A change the running poller takes up goes straight in: there is no
+    /// restart to agree to, and the order is something people flip often. The
+    /// hub has then just said that its settings are the ones on screen.
+    private func confirmOrApply() {
+        let target = hubSettings.adminTarget
+        Task {
+            guard let prompt = await model.prepareToApply(for: target) else { return }
+            if prompt.warning == nil {
+                await model.apply(for: target)
+            } else {
+                confirmingApply = true
+            }
+        }
     }
 
     private var header: some View {
@@ -399,6 +544,16 @@ struct HubControlSettingsSection: View {
     }
 
     // MARK: Control
+
+    private var applyButton: some View {
+        let needsConfirming: Bool = model.applyPrompt?.warning != nil
+        let label: String = needsConfirming || !model.hasChanges ? "Apply to hub" : applyLabel
+        return Button(label) {
+            confirmOrApply()
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(!model.canApply)
+    }
 
     private func exportMaySwitch(validated: Bool) -> Bool {
         let draft: HubControlSettings = model.draft
@@ -435,41 +590,23 @@ struct HubControlSettingsSection: View {
         )
         .font(.caption)
         .foregroundStyle(.secondary)
-        Group {
-            number("Minimum voltage", $model.draft.minimumVoltage, unit: "V")
-            number("Maximum voltage", $model.draft.maximumVoltage, unit: "V")
-            number("Maximum import", $model.draft.maximumImportKw, unit: "kW")
-            number("Import demand headroom", $model.draft.importHeadroomKw, unit: "kW")
-            number("Maximum export (inverter rating)", $model.draft.maximumExportKw, unit: "kW")
-            number("Export headroom above real export", $model.draft.exportHeadroomKw, unit: "kW")
-            number("Site export permission", $model.draft.siteExportPermissionKw, unit: "kW")
-        }
-        .disabled(!model.draft.dynamicVoltageEnabled)
-        DisclosureGroup("Advanced control behaviour") {
+        limits
+            .disabled(!model.draft.dynamicVoltageEnabled)
+        DisclosureGroup("Advanced control behaviour", isExpanded: $model.showsAdvanced) {
             VStack(spacing: 8) {
-                number("Safety margin", $model.draft.voltageSafetyMargin, unit: "V")
-                number("Deadband", $model.draft.voltageDeadband, unit: "V")
-                integer("Increase step", $model.draft.increaseStepW, unit: "W")
-                integer("Reduction step", $model.draft.reductionStepW, unit: "W")
-                integer("Near-limit reduction", $model.draft.nearLimitReductionW, unit: "W")
-                integer("Emergency reduction", $model.draft.emergencyReductionW, unit: "W")
-                number("Settle time", $model.draft.controlSettleTime, unit: "s")
-                number("Activation delay", $model.draft.controlActivationDelay, unit: "s")
-                number("Deactivation delay", $model.draft.controlDeactivationDelay, unit: "s")
-                number("Import activation", $model.draft.importActivationKw, unit: "kW")
-                number("Export activation", $model.draft.exportActivationKw, unit: "kW")
-                number("Minimum write interval", $model.draft.minimumWriteInterval, unit: "s")
+                advancedSteps
+                advancedTimes
             }
             .padding(.top, 6)
         }
         .disabled(!model.draft.dynamicVoltageEnabled)
         Toggle("Arbitrate priority with a Hypervolt charger", isOn: $model.draft.hypervoltEnabled)
             .disabled(!model.draft.dynamicVoltageEnabled)
-        Picker("Protect", selection: $model.draft.evPriority) {
-            Text("Battery charging").tag("battery")
-            Text("EV charging").tag("ev")
-            Text("Balanced").tag("balanced")
-        }
+        ChargeOrderForm(
+            order: $model.draft.chargeOrder,
+            saved: model.state?.settings.chargeOrder,
+            entries: $model.entries
+        )
         .disabled(!model.draft.dynamicVoltageEnabled || !model.draft.hypervoltEnabled)
         Toggle(
             "Hold the EV charger's voltage limits during Octopus charges",
@@ -477,27 +614,72 @@ struct HubControlSettingsSection: View {
         )
         .disabled(!model.draft.dynamicVoltageEnabled)
         HStack(spacing: 8) {
-            Button("Apply to hub") {
-                confirmingApply = true
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(
-                !model.hasChanges || model.applyState == .running
-                    || model.draft.minimumVoltage >= model.draft.maximumVoltage
-            )
+            applyButton
             Button("Revert") {
                 model.revert()
             }
-            .disabled(!model.hasChanges || model.applyState == .running)
+            .disabled(!model.canRevert)
             if model.applyState == .running {
                 ProgressView()
                     .controlSize(.small)
             }
         }
-        outcome(model.applyState)
+        FormProblem(text: model.changedElsewhere)
+        FormProblem(text: model.problem)
+        outcome(model.applyOutcome)
         Text("The hub checks every value with solis-poll's own rules before it changes anything.")
             .font(.caption)
             .foregroundStyle(.secondary)
+    }
+
+    // Apart from the form, which is already as much as the type checker should
+    // be given at once.
+
+    private var limits: some View {
+        Group {
+            limit("Minimum voltage", $model.draft.minimumVoltage, unit: "V")
+            limit("Maximum voltage", $model.draft.maximumVoltage, unit: "V")
+            limit("Maximum import", $model.draft.maximumImportKw, unit: "kW")
+            limit("Import demand headroom", $model.draft.importHeadroomKw, unit: "kW")
+            limit("Maximum export (inverter rating)", $model.draft.maximumExportKw, unit: "kW")
+            limit("Export headroom above real export", $model.draft.exportHeadroomKw, unit: "kW")
+            limit("Site export permission", $model.draft.siteExportPermissionKw, unit: "kW")
+        }
+    }
+
+    private var advancedSteps: some View {
+        Group {
+            advanced("Safety margin", $model.draft.voltageSafetyMargin, unit: "V")
+            advanced("Deadband", $model.draft.voltageDeadband, unit: "V")
+            advanced("Increase step", $model.draft.increaseStepW)
+            advanced("Reduction step", $model.draft.reductionStepW)
+            advanced("Near-limit reduction", $model.draft.nearLimitReductionW)
+            advanced("Emergency reduction", $model.draft.emergencyReductionW)
+        }
+    }
+
+    private var advancedTimes: some View {
+        Group {
+            advanced("Settle time", $model.draft.controlSettleTime, unit: "s")
+            advanced("Activation delay", $model.draft.controlActivationDelay, unit: "s")
+            advanced("Deactivation delay", $model.draft.controlDeactivationDelay, unit: "s")
+            advanced("Import activation", $model.draft.importActivationKw, unit: "kW")
+            advanced("Export activation", $model.draft.exportActivationKw, unit: "kW")
+            advanced("Minimum write interval", $model.draft.minimumWriteInterval, unit: "s")
+        }
+    }
+
+    private func limit(_ label: String, _ value: Binding<Double>, unit: String) -> FigureRow {
+        FigureRow(label, value, unit: unit, in: .limits, entries: $model.entries)
+    }
+
+    private func advanced(_ label: String, _ value: Binding<Double>, unit: String) -> FigureRow {
+        FigureRow(label, value, unit: unit, in: .advanced, entries: $model.entries)
+    }
+
+    /// The steps, which are all in whole watts.
+    private func advanced(_ label: String, _ value: Binding<Int>) -> FigureRow {
+        FigureRow(label, value, unit: "W", in: .advanced, entries: $model.entries)
     }
 
     // MARK: Sign-in
@@ -630,24 +812,6 @@ struct HubControlSettingsSection: View {
                 .font(.caption)
                 .foregroundStyle(.orange)
                 .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private func number(_ label: String, _ value: Binding<Double>, unit: String) -> some View {
-        LabeledContent(label) {
-            TextField(label, value: value, format: .number)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 75)
-            Text(unit).foregroundStyle(.secondary)
-        }
-    }
-
-    private func integer(_ label: String, _ value: Binding<Int>, unit: String) -> some View {
-        LabeledContent(label) {
-            TextField(label, value: value, format: .number)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 75)
-            Text(unit).foregroundStyle(.secondary)
         }
     }
 }

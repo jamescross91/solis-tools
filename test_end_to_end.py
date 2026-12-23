@@ -497,7 +497,14 @@ class HypervoltPriorityTests(unittest.TestCase):
         return bank
 
     def _run(
-        self, priority: str, inverter, hypervolt, directory: str, *, saved: bool = True
+        self,
+        priority: str,
+        inverter,
+        hypervolt,
+        directory: str,
+        *extra: str,
+        saved: bool = True,
+        commands: Sequence[str] = (),
     ) -> list[dict]:
         credentials_path = Path(directory) / "hypervolt.json"
         credentials = HypervoltCredentials(refresh_token=hypervolt.refresh_token)
@@ -539,7 +546,10 @@ class HypervoltPriorityTests(unittest.TestCase):
             "--hypervolt-insecure",
             "--ev-priority",
             priority,
-            wanted=5,
+            *extra,
+            # A raise waits two settle times on top of the first samples.
+            wanted=12,
+            commands=commands,
         )
 
     def test_session_telemetry_streams_from_the_sync_socket_alone(self):
@@ -745,6 +755,48 @@ class HypervoltPriorityTests(unittest.TestCase):
 
         self.assertTrue(hypervolt_applied, "expected the EV current to be raised")
         self.assertGreater(hypervolt_applied[0]["max_current"], 9000)
+
+    def test_the_charge_order_changes_on_the_running_poller(self):
+        """Two lines and a refused one, all written before the first poll."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            with FakeInverter(self._bank(voltage_raw=2400)) as inverter:
+                with FakeHypervoltCloud() as hypervolt:
+                    hypervolt.set_charging(True, true_milli_amps=16000)
+                    samples = self._run(
+                        "ev",
+                        inverter,
+                        hypervolt,
+                        directory,
+                        "--ev-first-kw",
+                        "4",
+                        commands=(
+                            "charge-order battery_first_kw=3 battery_first_until_percent=80",
+                            "charge-order maximum_import_kw=25",
+                            "ev-priority battery",
+                        ),
+                    )
+
+        control = [sample["voltage_control"] for sample in samples]
+        self.assertEqual(
+            control[-1]["charge_order"],
+            {
+                "ev_priority": "battery",
+                "battery_first_kw": 3.0,
+                "battery_first_until_percent": 80,
+                "ev_first_kw": 4.0,
+                "ev_share_percent": 0,
+                "first": "battery",
+            },
+        )
+        # The configuration again, and the maximum import where it was.
+        sent = [each["configuration"] for each in control if "configuration" in each]
+        self.assertEqual(sent[-1]["battery_first_w"], 3_000)
+        self.assertEqual({each["maximum_import_w"] for each in sent}, {14_000})
+        self.assertLess(len(sent), len(control))
+        events = [event["message"] for event in latest_events(samples)]
+        self.assertTrue(any("'maximum_import_kw' is not part of" in event for event in events))
 
     def test_a_cloud_that_accepts_and_never_answers_does_not_slow_the_samples(self):
         """Each sign-in used to hold readings and limit writes for its whole

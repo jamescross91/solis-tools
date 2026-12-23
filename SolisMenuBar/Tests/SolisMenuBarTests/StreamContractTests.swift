@@ -42,6 +42,10 @@ final class StoredConfigurationTests: XCTestCase {
         XCTAssertEqual(configuration.minimumWriteInterval, 5)
         XCTAssertFalse(configuration.hypervoltEnabled)
         XCTAssertEqual(configuration.evPriority, "battery")
+        XCTAssertEqual(configuration.batteryFirstKw, 0)
+        XCTAssertEqual(configuration.batteryFirstUntilPercent, 100)
+        XCTAssertEqual(configuration.evFirstKw, 0)
+        XCTAssertEqual(configuration.evSharePercent, 0)
         XCTAssertEqual(configuration.hypervoltCredentialsPath, "")
         XCTAssertFalse(configuration.octopusEnabled)
         XCTAssertEqual(configuration.octopusCredentialsPath, "")
@@ -76,6 +80,27 @@ final class StoredConfigurationTests: XCTestCase {
         XCTAssertTrue(configuration.pvEnabled)
     }
 
+    /// The poller refuses to start with a limit out of range. Zero is in no
+    /// range, but means "off" and must stay off.
+    func testStoredChargeOrderFiguresAreClampedAndOffStaysOff() throws {
+        let clamped = MonitorConfiguration.form(
+            try defaults([
+                "batteryFirstKw": 0.1, "batteryFirstUntilPercent": 5, "evFirstKw": 40.0,
+                "evSharePercent": 95,
+            ])
+        )
+        XCTAssertEqual(clamped.batteryFirstKw, 0.5)
+        XCTAssertEqual(clamped.batteryFirstUntilPercent, 10)
+        XCTAssertEqual(clamped.evFirstKw, 25)
+        XCTAssertEqual(clamped.evSharePercent, 90)
+        let off = MonitorConfiguration.form(
+            try defaults(["batteryFirstKw": 0.0, "evFirstKw": 0.0, "evSharePercent": 0])
+        )
+        XCTAssertEqual(off.batteryFirstKw, 0)
+        XCTAssertEqual(off.evFirstKw, 0)
+        XCTAssertEqual(off.evSharePercent, 0)
+    }
+
     /// The form used to write every edit straight to the preferences, so one
     /// that was never saved, dynamic control included, took effect at the next
     /// launch.
@@ -108,6 +133,7 @@ final class StoredConfigurationTests: XCTestCase {
             emergencyReductionW: 2_010, controlSettleTime: 5.5, controlActivationDelay: 6.5,
             controlDeactivationDelay: 10.5, importActivationKw: 1.2, exportActivationKw: 0.6,
             minimumWriteInterval: 7, hypervoltEnabled: true, evPriority: "ev",
+            batteryFirstKw: 3.5, batteryFirstUntilPercent: 85, evFirstKw: 4.5, evSharePercent: 40,
             hypervoltCredentialsPath: "/h.json", octopusEnabled: true,
             octopusCredentialsPath: "/o.json"
         )
@@ -135,6 +161,27 @@ final class StoredConfigurationTests: XCTestCase {
                 )
             }
         }
+    }
+}
+
+@MainActor
+final class ChargeOrderLabelTests: XCTestCase {
+    func testTheDashboardSaysWhoIsFirstNowAndKeepsTheOlderWordsWithoutIt() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let order = try decoder.decode(
+            ChargeOrderDetails.self,
+            from: Data(
+                #"{"ev_priority": "battery", "battery_first_until_percent": 80, "first": "ev"}"#.utf8
+            )
+        )
+        XCTAssertEqual(
+            DashboardView.chargeOrderLabel(order, priority: "battery"),
+            "car first, battery reached 80%"
+        )
+        XCTAssertEqual(
+            DashboardView.chargeOrderLabel(nil, priority: "battery"), "protecting battery charging"
+        )
     }
 }
 

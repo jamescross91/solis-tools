@@ -130,6 +130,64 @@ final class StreamProcessorTests: XCTestCase {
     }
 }
 
+@MainActor
+final class PollerArgumentTests: XCTestCase {
+    private static let refinements = [
+        "--battery-first-kw", "--battery-first-until-percent", "--ev-first-kw", "--ev-share-percent",
+    ]
+
+    private func configuration() throws -> MonitorConfiguration {
+        var configuration = MonitorConfiguration.form(try temporaryDefaults(prefix: "solis-arguments"))
+        configuration.dynamicVoltageEnabled = true
+        configuration.hypervoltEnabled = true
+        return configuration
+    }
+
+    /// The value that follows each refinement's flag, for those passed.
+    private func passed(_ configuration: MonitorConfiguration) -> [String: String] {
+        let arguments = PollerProcessSource.arguments(for: configuration)
+        var values: [String: String] = [:]
+        for flag in Self.refinements {
+            guard let index = arguments.firstIndex(of: flag) else { continue }
+            values[flag] = arguments[index + 1]
+        }
+        return values
+    }
+
+    /// An older solis-poll does not know these flags and would not start.
+    func testRefinementsAtTheirDefaultsAreNotPassed() throws {
+        let configuration = try configuration()
+        XCTAssertEqual(passed(configuration), [:])
+        let arguments = PollerProcessSource.arguments(for: configuration)
+        let index = try XCTUnwrap(arguments.firstIndex(of: "--ev-priority"))
+        XCTAssertEqual(arguments[index + 1], "battery")
+    }
+
+    func testEachRefinementIsPassedOnceItIsSet() throws {
+        var configuration = try configuration()
+        configuration.batteryFirstKw = 3
+        XCTAssertEqual(passed(configuration), ["--battery-first-kw": "3.0"])
+        configuration.batteryFirstUntilPercent = 80
+        configuration.evFirstKw = 4.5
+        configuration.evSharePercent = 40
+        XCTAssertEqual(
+            passed(configuration),
+            [
+                "--battery-first-kw": "3.0", "--battery-first-until-percent": "80",
+                "--ev-first-kw": "4.5", "--ev-share-percent": "40",
+            ]
+        )
+    }
+
+    func testNothingAboutTheOrderIsPassedWithoutACharger() throws {
+        var configuration = try configuration()
+        configuration.batteryFirstKw = 3
+        configuration.hypervoltEnabled = false
+        XCTAssertEqual(passed(configuration), [:])
+        XCTAssertFalse(PollerProcessSource.arguments(for: configuration).contains("--ev-priority"))
+    }
+}
+
 /// PollerProcessSource against a shell script standing in for solis-poll.
 @MainActor
 final class PollerProcessSourceTests: XCTestCase {

@@ -94,7 +94,7 @@ optional, so an older read-only poller still decodes.
 | `desired_limit_w` | Requested limit in watts, or null; not proof of an applied write |
 | `raw_voltage_v`, `filtered_voltage_v` | PCC voltage in volts, nullable when unavailable |
 | `emergency` | Whether the decision requests emergency intervention |
-| `configuration` | Effective controller configuration in snake_case; see README control defaults. **Present in the first sample of a run only**: it cannot change while the process runs |
+| `configuration` | Effective controller configuration in snake_case; see README control defaults. **Present in the first sample of a run, and once more after each live change of the charge order; absent otherwise.** Consumers keep the last one they received |
 | `voltage_source` | Description of the meter/PCC register source |
 | `estimated_voltage_sensitivity_v_per_kw` | Recent measured response estimate, or null |
 | `import_actuator`, `export_actuator` | Register diagnostics described below |
@@ -103,8 +103,9 @@ optional, so an older read-only poller still decodes.
 | `recent_events` | Up to 20 recent events from the running process. **Present in the first sample and whenever the log has changed since the previous sample; absent otherwise.** Consumers keep the last list they received; the menu-bar app does this in `MonitorStore` |
 | `daily_summary` | Current local-day aggregates, refreshed approximately once a minute, or null |
 | `recovery_note` | Startup recovery explanation, or null |
-| `ev_priority` | `battery`, `ev` or `balanced`, or null when `--hypervolt-enable` is off; see `docs/hypervolt-integration.md` |
-| `live_settings` | Settings this poller takes on stdin without a restart; currently `["ev_priority"]`. Additive: an older poller omits it, and a consumer must then restart it to change them |
+| `ev_priority` | `battery`, `ev` or `balanced`, or null when `--hypervolt-enable` is off; see `docs/hypervolt-integration.md`. The order that was chosen, which `charge_order.first` may differ from |
+| `charge_order` | Who gets the grid power after the house, described below, or null when `--hypervolt-enable` is off. Additive: an older poller omits it |
+| `live_settings` | Settings this poller takes on stdin without a restart; currently `ev_priority`, `battery_first_kw`, `battery_first_until_percent`, `ev_first_kw` and `ev_share_percent`. An older poller lists `ev_priority` alone or omits the field, and a consumer must then restart it to change the rest |
 | `ev_charging` | Whether the Hypervolt charger is confirmed charging, or null when the feature is off; a stale or unreachable cloud link reads as `false`, never guessed `true` |
 | `hypervolt_actuator` | EV charger current diagnostics, described below, or null when the feature is off |
 | `ev_voltage_limits_active` | Whether the EV charger's band governed the last sample: the car is confirmed charging or an Octopus charge window (with its lead-in) covers it |
@@ -146,6 +147,19 @@ must allow for that; the poller itself gives up on the link after 90. It
 restarts from an arriving frame, not from a reconnect, so `connected` can be
 true with an old value just after one. It says nothing about whether the car is
 charging: `ev_charging` still decides that.
+
+`charge_order` says how the grid power left after the house is given out:
+
+| Field | Meaning |
+| --- | --- |
+| `ev_priority` | `battery` (house, battery, car), `ev` (house, car, battery) or `balanced` (house, then shared) |
+| `battery_first_kw` | With `battery`: the battery comes first for up to this much. 0 for no limit, or 0.5 to 25 |
+| `battery_first_until_percent` | With `battery`: the battery level at which the car comes first, until it falls 5 points lower. Whole, 10 to 100; 100 is never |
+| `ev_first_kw` | With `ev`: the car comes first for up to this much. 0 for no limit, or 1.5 to 25 |
+| `ev_share_percent` | With `balanced`: the car's part. Whole, 0 for half of each change to the limit, or 10 to 90 |
+| `first` | Who comes first **now**: `battery`, `ev` or `shared`. It is `ev` under `battery` once the battery has reached its level |
+
+A setting that belongs to another order is reported but has no effect.
 
 `octopus_schedule` contains `charge_window_active`, `active_window`,
 `next_window`, `planned_windows`, `lead_time_s`, `fetched_at` and
@@ -200,11 +214,22 @@ consumer has written `attention off` to the poller's stdin and dynamic control
 has nothing to regulate or restore. The menu-bar app writes `attention on`
 when its popover opens and `attention off` when it closes. The poller waits on
 stdin rather than sleeping, so `attention on` is answered with a poll at once.
-A Wattlark hub also writes `ev-priority battery`, `ev-priority ev` or
-`ev-priority balanced` to change `--ev-priority` on the running poller, when
-the stream lists `ev_priority` in `voltage_control.live_settings`. The change
-is applied before the next poll and logged as an event. Other lines are
-ignored; a closed stdin means attention is assumed for the rest of the run.
+
+A Wattlark hub also changes the charge order on the running poller, one line
+at a time, with any of the settings that `voltage_control.live_settings` lists:
+
+```
+charge-order ev_priority=battery battery_first_kw=3 battery_first_until_percent=80
+```
+
+The keys, units and ranges are those of `charge_order` above. A line is applied
+whole or not at all: an unknown or repeated key, a value that does not parse or
+one out of range changes nothing. Either way the poller logs an event, and
+after a change it sends `configuration` again. Lines are applied in turn before
+the next poll. `ev-priority battery`, `ev-priority ev` and `ev-priority
+balanced` are the older form of `charge-order ev_priority=...`, and all that a
+poller listing only `ev_priority` takes. Other lines are ignored; a closed
+stdin means attention is assumed for the rest of the run.
 
 ## Changing it
 
