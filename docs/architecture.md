@@ -32,10 +32,10 @@ crash journal, so safety behaviour can be tested with deterministic samples.
 
 | Layer | What it holds |
 | --- | --- |
-| Register map | `INVERTER_FAULTS`, `STATUS_LABELS`, the `*_SPANS` on `SolisClient` and the addresses inside `poll_slow` / `poll_fast` |
+| Register map | `INVERTER_FAULTS`, `STATUS_LABELS`, the `*_SPANS` on `SolisClient` and the addresses inside `_decode_slow` / `_complete_poll` |
 | Client | `SolisClient` — connect, read, decode, range-check |
 | Recording | `Recorder` — CSV/JSONL append, bounded history restore |
-| Presentation | `render`, `sparkline`, `bar`, `fit`, `Palette` |
+| Presentation | `render`, `HistoryGraphs`, `sparkline`, `bar`, `fit`, `Palette` |
 | Interfaces | `parse_args`, `print_once`, `stream_payload`, `main` |
 | Voltage control | Typed actuators, baseline ownership, SQLite minute history and event log |
 | Hypervolt | `hypervolt_client.py` — cloud auth and WebSocket transport for the EV charger, independent of Modbus |
@@ -66,8 +66,9 @@ A Hypervolt charger has no local protocol, so it is not part of the Modbus
 transaction above. `hypervolt_client.py` is a separate, independent transport
 speaking Hypervolt's cloud API — Keycloak OAuth2 plus a hand-rolled WebSocket
 client, described in full in `docs/hypervolt-integration.md`. `solis_poll.py`
-polls it every loop iteration alongside, not instead of, the Modbus poll, with
-its own reconnect/backoff state.
+polls it every loop iteration alongside, not instead of, the Modbus poll, through
+`HypervoltLink`, which signs in on a background thread with its own backoff so
+that the loop never waits for the cloud.
 
 `voltage_control.py` stays transport-independent: it gained EV configuration
 fields, a `_voltage_bounds()` resolver that tightens the operating band while
@@ -115,23 +116,42 @@ still passes through `_registers`, so its call-site reference is 33252.
 Power flows change continuously; temperature, inverter state, fault words and
 daily energy do not. `--interval` (0.5 s) drives the fast read;
 new menu-bar configurations explicitly select 2 s instead.
-`--slow-interval` (10 s) drives the rest.
+`--slow-interval` (10 s) drives the rest, except that daily PV energy is read at
+most once a minute.
 
 Each poll is as few requests as the Modbus limit of 125 registers allows,
 because a request through a Wi-Fi data logger is a round trip of tens of
-milliseconds however few registers it carries. The fast poll reads raw
-33073–33150 (33057–33150 with `--pv`), covering grid voltage, battery direction,
-state of charge, BMS fault words, house load and battery power, then 33263–33264
-(33251–33264 with meter voltage). Grid power cannot join the first block: 33073
-to 33264 is 192 registers. The slow poll reads 33093–33120 (33035–33120 with
-`--pv`) as one block. A device that answers a block read with a Modbus
-exception is read span by span for that poll, and after two consecutive
+milliseconds however few registers it carries, and of seconds on some. A poll
+reads raw 33073–33150 (33057–33150 with `--pv`), covering grid voltage, battery
+direction, state of charge, BMS fault words, house load and battery power, then
+33263–33264 (33251–33264 with meter voltage). Grid power cannot join the first
+block: 33073 to 33264 is 192 registers.
+
+The first block also holds temperature, inverter state and the fault words, so
+when those are due `SolisClient.poll` decodes them from it rather than asking
+again. Only PV energy today, 33035, lies outside, and it is read by itself.
+One refusal of that read is retried at once rather than costing the session.
+Widening the block to 33035–33150 would save that request too, but at 116
+registers it is wider than anything sent to a real logger so far. A refusal
+would be harmless; a logger that hangs or drops the connection over it would
+not, because some refuse new connections for minutes, and software cannot undo
+that. The widest read therefore stays at 94 until 116 has been tried on
+hardware.
+
+A logger that refuses the first block has the slow registers read separately,
+33093–33120 (33035–33120 with `--pv`), when they are due and before the power
+registers, so the voltage the controller acts on is no older for it.
+
+A device that answers a block read with a Modbus exception, or with too few
+registers, is read span by span for that poll, and after two consecutive
 refusals for the rest of the run; a transport failure propagates unchanged, so
 a dead link is detected no later than before. The meter/PCC register is probed
 once per run rather than on every fast poll, because firmware without it
 answered the same read with illegal-address every half second.
 
-After a connection failure the reconnect delay doubles from 1 s to 60 s. The
+The first redial after a dropped connection is immediate. If no poll succeeds
+after that, the delay doubles from 1 s to 60 s, whether the logger refuses the
+connection or accepts it and then closes it. The
 loop does not poll during that wait: PyModbus dials the host inside every read,
 so polling through the backoff made a connect attempt every interval.
 
@@ -160,6 +180,12 @@ value is physically impossible. The same signal means two different things:
   keep the connection, count it in `rejected_samples`.
 
 Treating both as fatal is why one bad frame used to end a multi-week run.
+
+The meter/PCC voltage is the exception. In a power cut, or with the meter's link
+down, it may honestly read 0 for hours (not confirmed on hardware), and every
+other register is still good. So the sample is kept with no meter voltage,
+control is suspended with the value it read as the reason, and the filter and
+the three recovery samples start again when it comes back.
 
 ### Recording and history
 
@@ -292,12 +318,102 @@ reports the resulting gate so the menu-bar toggle is enabled only for the active
 matching configuration.
 
 Control acquisition carries a monotonic meter-request timestamp through the
-reading; envelope emission time is not evidence of fresh voltage. The runtime
-checks freshness again immediately before writes, including baseline restoration.
-The endpoint-scoped journal uses write-ahead pending commands, file and directory
-fsync, atomic replacement and a process-lifetime endpoint lock. Readback resolves
-an interrupted write to either the prior or intended value; other values suspend
-recovery. Recovered active-session baselines constrain the actuator maximum.
+reading; envelope emission time is not evidence of fresh voltage. The
+endpoint-scoped journal uses write-ahead pending commands, file and directory
+fsync, atomic replacement and a process-lifetime endpoint lock.
+
+### Who owns a limit
+
+The import limit (43488) and the export limit (43074) are owned separately, and
+every rule below applies to each on its own. They are one set, because each was
+added after a limit was lost through a gap between two of the others.
+
+**Whose value is in the register.** `baseline_raw` is the household's own limit,
+the one to hand back. `last_commanded_raw` is what the register held when this
+program last wrote or read it. While the two differ the limit is *outstanding*:
+ours to hand back. It stays outstanding until the baseline is back in the
+register or the household sets another limit, whatever else happens in between: a
+refused write, a lost connection, an emergency on the other limit, a restart.
+
+`sent_raws` holds the values this program has sent that the register has not been
+seen to settle on: the reply was lost, or the write was answered and the register
+still showed its old value, as a data logger that answers reads from memory
+would. Any of them may turn up later, and is then ours, not the household's. They
+are remembered until the last one shows, or until a read a minute after they were
+sent, and across a restart. While there are any, the limit counts as outstanding,
+and a household value equal to one of them cannot be told apart from it.
+
+**The household always wins.** The register is read before every write. A value
+that is neither the old one nor the one being written was set in the Solis app
+(or by an installer), so it becomes the baseline and also the most this program
+will set until the household changes it again. It survives a restart, and a limit
+changed while the monitor was idle or stopped counts too. A value outside the
+configured range is not adopted: control of that direction is suspended, with
+the reason in the stream, nothing is written to it even on the way out, and it
+is looked at again every 5 s. The limit in force when the monitor first ran is
+the baseline but not a cap: taking import above it is what `--maximum-import-kw`
+asks for. Modbus has no compare-and-swap, so a change made in the instant
+between the read and the write cannot be seen.
+
+**When a sample is fresh enough.** Age counts from the start of the meter
+request.
+
+| Write | Rule |
+| --- | --- |
+| A cut | The sample must be under 6 s old when the decision is made. The cut is then always sent, however long the requests in between take. |
+| A raise | The voltage must be under 4 s old when the write is sent, and still clear. If the reads that come first have used the 4 s up, the meter is read again, last. |
+| A baseline nobody is regulating | As a raise, and the voltage must be inside the band by the safety margin. After 10 minutes inside the band without the margin will do. |
+| On the way out | As a raise, but at any voltage: without the monitor, the household's own limit is what should be in force. |
+
+So a data logger can take almost 4 s to answer and still have its limits
+raised, given a `--timeout` above that (a reply that takes longer than the
+timeout, 3 s by default, counts as lost); the two reads before a write used to count against the same sample,
+which stopped raises at 1.4 s a reply and cuts at 2.1 s.
+
+**An emergency** reads the live register first, so the cut is counted from a
+limit the household may have just lowered, and never raises it. An inverter that
+refuses that read twice, or lets it time out twice running, is cut from the last
+known limit: at that point the voltage matters more. From a poll that shows an
+emergency to the write takes at most three and a half replies.
+
+**After a cut for the voltage** nothing usually flows any more, because of the
+cut. That is not the end of the session: the limit stays under control for up to
+10 minutes and comes back in normal increase steps while the voltage is clear.
+A flow in the other direction takes over at once.
+
+**When a write is refused.** `WriteDeferred` (too old, no longer clear, not
+taken by the inverter) and `JournalError` (the recovery record cannot be
+written) hold the limit, say why, and try again. They are deliberately not
+connection errors: the link is fine, and dropping the only Modbus session over
+one can leave a data logger refusing connections for minutes. A write the inverter
+answers with an exception is one of these. Only a write whose outcome is unknown
+drops the link, and the register is read before anything else is written. A
+baseline the inverter will not take is asked for less and less often, down to
+every five minutes.
+
+**The journal.** No limit is moved without a record on disk of the baseline and
+the value about to be written, with one exception: the baseline itself, which
+needs none, since a restart that finds it in force has nothing to do. A few
+blocks are kept in a `.spare` file beside the journal and given up when the disk
+is full, so cuts continue. After an unclean stop, start-up only reads. A live
+value matching the last or the pending command is ours and goes back by the
+rules above, even above today's configured maximum; anything else is the
+household's.
+
+**If a limit cannot be handed back** the monitor says so: as an event and in the
+stream while running, and on stderr as `baseline restoration deferred` or
+`baseline restoration failed` when stopping. The hub looks for those words. A run
+that stops before it has read a limit an earlier one left reduced says so too. An
+export limit whose validation record has since gone cannot be written, so it stays
+in the journal as owed, and is reported at every stop, until export control is
+validated again.
+
+`test_simulated_plant.py` runs `main()` against a simulated house and checks
+these promises over seeded random runs of slow, lost and refused replies, kills,
+clock steps and changes in the Solis app.
+
+### Import demand
+
 Import regulation starts a per-session ceiling at initial measured grid demand
 plus configured headroom. It follows genuine measured demand in both directions,
 raising promptly but requiring a 500 W fall to persist for 30 seconds before
@@ -307,15 +423,21 @@ demand estimate so the controller cannot ratchet its own ceiling. Upward trackin
 pauses while a command response is pending.
 
 While regulation is active, the runtime checks the typed actuator every five
-seconds and immediately before a normal write. A value changed by another Solis
-client is adopted as the current limit and new journal baseline, and the demand
-ceiling is re-anchored so optimisation continues from the manual value. This
+seconds, unless a write has just read it, and immediately before a write. This
 adds at most one FC03 check per five seconds for the active actuator; it never
 writes an arbitrary register. Suppressed command proposals become holding
 samples and only real writes or operating-state transitions enter the event log.
 
 SQLite telemetry transactions are batched for 60 seconds, with event and close
-flushes. Safety-journal writes are independent and durable before transmission.
+flushes. `OptionalVoltageHistory` stands between them and the control loop: any
+error is a warning, waits at most a second, and closes the store for a minute.
+The file is in write-ahead mode with `synchronous=NORMAL`, so a commit does not
+wait for a reader and syncs the disk only when SQLite folds its log back into the
+file, about once in 1000 pages; it used to take four syncs on the control loop's
+thread every time. A file in the older mode is switched when it is opened, unless
+somebody is reading it at that moment. It then stays as it was, with its own full
+syncs, until the next start.
+Safety-journal writes are independent and durable before transmission.
 Sensitivity observations use signed measured grid-power responses and expire
 even if no later command occurs. The menu-bar lifecycle serialises asynchronous
 stop/start requests, drains pipes until exit and refuses replacement on timeout.
@@ -338,6 +460,7 @@ See [releasing.md](releasing.md).
 | --- | --- |
 | Decoders, recorder, sparkline | `test_solis_poll.py`, with a fake client |
 | Control, freshness, write recovery, ownership and history | `test_voltage_control.py`, deterministic samples and fake clients |
+| Who owns a limit, whatever goes wrong | `test_simulated_plant.py`, the real `main()` over a virtual clock and a simulated house |
 | Poll loop, reconnect, CLI, recording | `test_end_to_end.py`, real subprocess against `fake_inverter.py` |
 | Python/Swift contract | `SolisHubKit/Tests/`, `SolisMenuBar/Tests/SolisMenuBarTests/` |
 
