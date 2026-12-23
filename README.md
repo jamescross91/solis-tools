@@ -295,7 +295,7 @@ Shutdown without a fresh reading even then leaves the current limit and unclean
 journal intact for the next start to recover rather than raising power.
 
 Stopping the menu-bar poller is asynchronous and keeps draining its output. If
-it has not exited after 15 seconds, the app reports pending restoration and
+it has not exited after 25 seconds, the app reports pending restoration and
 retains the process instead of launching another one. Minute-history transactions
 are committed once per minute in steady operation, on meaningful events, and on
 close; an abrupt crash can lose the current uncommitted history, not the separately

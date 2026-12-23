@@ -3,11 +3,34 @@
 Notable user-visible changes. This project follows [semantic
 versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.11.0
+
+Who gets the grid power after the house can be set in detail and changed while
+the monitor runs, a limit the voltage control changed always goes back to the
+household's own, and the hub's token is sent over http only to a hub that has
+proved itself.
 
 Update the Wattlark hub before the menu bar. A hub without `/v1/identity` is
 no longer sent the token over http, and one found by Bonjour needs the newer
-proof described under Security. An https address works with any hub.
+proof described under Security. An https address works with any hub. Stop the
+running menu-bar app before upgrading.
+
+Dynamic voltage control stays off unless you turned it on, and export control
+still needs its validation record. With control on, two things differ at once:
+`--ev-priority battery` and `ev` share power as described under Changed, and a
+limit set in the Solis app after the upgrade is the most the control will set
+until it is changed again.
+
+A limit set before the upgrade, or in force when control is first turned on, is
+only handed back when the control has finished with it. As in 0.10.0, the
+control still goes above it, up to the configured maximum. To make it the most
+the control will set, change it in the Solis app to a slightly different value
+while the monitor runs and leave it there, or lower `--maximum-import-kw` or
+`--maximum-export-kw`. Check both limits in the Solis app after upgrading,
+because an earlier version may have left one reduced.
+
+Before going back to 0.10.0, stop the monitor normally and check both limits.
+After a crash, 0.10.0 can take a reduced limit for the household's own.
 
 ### Security
 
@@ -29,19 +52,6 @@ proof described under Security. An https address works with any hub.
   what the check does not cover.
 - Requests to the hub over http no longer use the system's proxy, which a
   network can set. Redirects from the hub are refused, as before.
-
-### Changed
-
-- A hub in a container or behind port forwarding, or a reverse proxy, cannot be
-  used by an http address, because it cannot prove that address. Use its https
-  address. http to a public address stops working once the hub is updated.
-- A wrong token for a home address is reported as "The hub at ... does not hold
-  this access token", because the token is no longer sent to find out.
-- SolisHubKit makes the check inside `URLSessionHTTPTransport` and
-  `URLSessionHubTransport`, so an app that uses them needs no change.
-  `HubIdentity.verify` and the `verifyIdentity` parameter of `HubClient.init`
-  are gone. `HubIdentityError.notProven` now carries the host, and the enum has
-  three more cases. `HubHTTPTransport` gains `fetch(_:for:)`, with a default.
 
 ### Added
 
@@ -131,6 +141,16 @@ proof described under Security. An https address works with any hub.
   switched when it is opened. While the monitor runs there are two more files
   beside it, ending in `-wal` and `-shm`; a program that reads the history needs
   write access to the folder.
+- A hub in a container or behind port forwarding, or a reverse proxy, cannot be
+  used by an http address, because it cannot prove that address. Use its https
+  address. http to a public address stops working once the hub is updated.
+- A wrong token for a home address is reported as "The hub at ... does not hold
+  this access token", because the token is no longer sent to find out.
+- SolisHubKit makes the check inside `URLSessionHTTPTransport` and
+  `URLSessionHubTransport`, so an app that uses them needs no change.
+  `HubIdentity.verify` and the `verifyIdentity` parameter of `HubClient.init`
+  are gone. `HubIdentityError.notProven` now carries the host, and the enum has
+  three more cases. `HubHTTPTransport` gains `fetch(_:for:)`, with a default.
 
 ### Fixed
 
@@ -185,13 +205,14 @@ proof described under Security. An https address works with any hub.
   session was dropped again and again and a low voltage was never answered.
   The meter is now read again just before an increase, an accepted reduction is
   always sent, and a refused write is held rather than dropping the session.
-- A limit set in the Solis app is never overwritten or exceeded. An emergency
-  cut was counted from the last known limit without looking, so it could raise
-  a lower one; a limit lowered during charging was trimmed on down to 1 kW; and
-  the controller climbed above the chosen value. It is now the most the
-  controller will set until it is changed again, restarts included. Set it to
-  the configured maximum to give the controller its whole range back.
-  The stream says so when it is what stops the import ceiling rising.
+- A limit set in the Solis app since the upgrade is never overwritten or
+  exceeded. An emergency cut was counted from the last known limit without
+  looking, so it could raise a lower one; a limit lowered during charging was
+  trimmed on down to 1 kW; and the controller climbed above the chosen value.
+  It is now the most the controller will set until it is changed again,
+  restarts included. Set it to the configured maximum to give the controller
+  its whole range back. The stream says so when it is what stops the import
+  ceiling rising.
 - A limit set outside the configured range suspends control of that direction,
   with the reason, until it is back in range. It used to stop the monitor. So
   did a change made during an unconfirmed write, which also kept it from
