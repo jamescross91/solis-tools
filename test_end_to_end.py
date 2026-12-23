@@ -496,9 +496,17 @@ class HypervoltPriorityTests(unittest.TestCase):
         bank[43488] = 140  # 14.0 kW import ceiling
         return bank
 
-    def _run(self, priority: str, inverter, hypervolt, directory: str) -> list[dict]:
+    def _run(
+        self, priority: str, inverter, hypervolt, directory: str, *, saved: bool = True
+    ) -> list[dict]:
         credentials_path = Path(directory) / "hypervolt.json"
-        HypervoltCredentials(refresh_token=hypervolt.refresh_token).save(credentials_path)
+        credentials = HypervoltCredentials(refresh_token=hypervolt.refresh_token)
+        if saved:
+            credentials.save(credentials_path)
+        else:  # The directory cannot be written with save().
+            credentials_path.write_text(
+                json.dumps({"refresh_token": credentials.refresh_token}), encoding="utf-8"
+            )
         return stream_samples(
             "--host",
             "127.0.0.1",
@@ -597,6 +605,7 @@ class HypervoltPriorityTests(unittest.TestCase):
 
         bank = self._bank()
         bank[33251] = 2140  # 214.0 V: under the 215 V floor
+        bank[33264] = 0xC950  # -14.0 kW import: the cut counts from the import
         with tempfile.TemporaryDirectory() as directory:
             with FakeInverter(bank) as inverter, FakeHypervoltCloud() as hypervolt:
                 hypervolt.set_charging(True, true_milli_amps=32000)
@@ -737,6 +746,46 @@ class HypervoltPriorityTests(unittest.TestCase):
         self.assertTrue(hypervolt_applied, "expected the EV current to be raised")
         self.assertGreater(hypervolt_applied[0]["max_current"], 9000)
 
+    def test_a_cloud_that_accepts_and_never_answers_does_not_slow_the_samples(self):
+        """Each sign-in used to hold readings and limit writes for its whole
+        ten second timeout, and again at every retry."""
+        import socket
+        import tempfile
+
+        class Silent:
+            refresh_token = "unused"
+
+            def __init__(self) -> None:
+                self.socket = socket.create_server(("127.0.0.1", 0))
+                self.port = self.socket.getsockname()[1]
+
+        silent = Silent()
+        self.addCleanup(silent.socket.close)
+        with tempfile.TemporaryDirectory() as directory, FakeInverter(self._bank()) as inverter:
+            started = time.monotonic()
+            samples = self._run("battery", inverter, silent, directory)
+            elapsed = time.monotonic() - started
+            writes = list(inverter.writes)
+
+        self.assertGreaterEqual(len(samples), 5)
+        # Stopping does not wait for the attempt either.
+        self.assertLess(elapsed, 9)
+        self.assertEqual(writes[0], (43488, 130))
+        self.assertEqual(writes[-1], (43488, 140))
+        self.assertFalse(samples[-1]["voltage_control"]["hypervolt_actuator"]["connected"])
+
+    def test_a_token_that_cannot_be_saved_is_a_warning(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "hypervolt.json.tmp").mkdir()
+            with FakeInverter(self._bank()) as inverter, FakeHypervoltCloud() as hypervolt:
+                hypervolt.set_charging(True, true_milli_amps=16000)
+                samples = self._run("battery", inverter, hypervolt, directory, saved=False)
+
+        self.assertGreaterEqual(len(samples), 5)
+        self.assertTrue(samples[-1]["voltage_control"]["hypervolt_actuator"]["connected"])
+
     def test_the_stream_carries_the_live_charging_rate(self):
         import tempfile
 
@@ -750,6 +799,11 @@ class HypervoltPriorityTests(unittest.TestCase):
         self.assertAlmostEqual(hypervolt_details["charging_power_kw"], 31.5 * 215.5 / 1000, 2)
         self.assertEqual(hypervolt_details["session_energy_kwh"], 4.2)
         self.assertIsNotNone(hypervolt_details["telemetry_age_s"])
+        self.assertIsInstance(hypervolt_details["last_frame_age_s"], float)
+        # An update is itself a frame, so the link is never older than the values.
+        self.assertLessEqual(
+            hypervolt_details["last_frame_age_s"], hypervolt_details["telemetry_age_s"]
+        )
 
 
 class OctopusChargeWindowTests(unittest.TestCase):
@@ -894,7 +948,7 @@ class OctopusChargeWindowTests(unittest.TestCase):
             plan.write_text(
                 json.dumps(
                     {
-                        "fetched_at": now.isoformat(),
+                        "fetched_at": (now - timedelta(minutes=10)).isoformat(),
                         "planned": [
                             {
                                 "start": (now + timedelta(seconds=60)).isoformat(),
@@ -918,6 +972,11 @@ class OctopusChargeWindowTests(unittest.TestCase):
         schedule = latest_octopus_schedule(samples)
         self.assertEqual(len(schedule["dispatches"]), 1)
         self.assertIsNone(schedule["last_error"])
+        # When the hub read Octopus, not when the poller read the file.
+        self.assertEqual(
+            datetime.fromisoformat(schedule["fetched_at"]),
+            now.replace(microsecond=0) - timedelta(minutes=10),
+        )
 
     def test_a_later_charge_is_reported_without_tightening_the_band(self):
         import tempfile
@@ -1185,6 +1244,100 @@ class TransientFaultTests(unittest.TestCase):
         self.assertGreaterEqual(len(samples), 14)
         self.assertGreater(samples[-1]["health"]["reconnects"], 0)
         self.assertGreater(samples[-1]["health"]["successful_polls"], 1)
+
+
+class LimitedLoggerTests(unittest.TestCase):
+    """Loggers differ in how wide a read they take, and in what they do with
+    one that is too wide. None may cost the session or a steady stream of
+    retries: a real logger can refuse new connections for minutes."""
+
+    # The widest read any release has sent, with --pv.
+    WIDEST_PROVEN_READ = 94
+
+    def _stream(self, inverter: FakeInverter, *arguments: str) -> list[dict]:
+        return stream_samples(
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(inverter.port),
+            "--interval",
+            "0.05",
+            "--timeout",
+            "0.5",
+            *arguments,
+            wanted=12,
+        )
+
+    def _assert_undisturbed(self, inverter: FakeInverter, samples: list[dict]) -> None:
+        self.assertGreaterEqual(len(samples), 12)
+        self.assertEqual([sample["error"] for sample in samples], [None] * len(samples))
+        self.assertEqual(samples[-1]["health"]["reconnects"], 0)
+        self.assertEqual(inverter.connections, 1)
+        reading = samples[-1]["reading"]
+        self.assertEqual(reading["grid_voltage_v"], 242.7)
+        self.assertEqual(reading["inverter_temperature_c"], 52.4)
+        self.assertEqual(reading["inverter_status"], "Generating")
+        self.assertEqual(reading["pv_today_kwh"], 12.5)
+
+    def test_no_poll_reads_wider_than_a_real_logger_has_been_seen_to_take(self):
+        for fault in ("refuse", "stall", "short"):
+            with self.subTest(fault=fault):
+                limit = self.WIDEST_PROVEN_READ
+                with FakeInverter(max_read=limit, over_max_read=fault) as inverter:
+                    samples = self._stream(inverter, "--pv", "--slow-interval", "0.05")
+                    self._assert_undisturbed(inverter, samples)
+                    self.assertLessEqual(max(count for _, count in inverter.input_reads), limit)
+
+    def test_a_refused_or_short_block_is_given_up_after_two_polls(self):
+        for fault in ("refuse", "short"):
+            with self.subTest(fault=fault):
+                with FakeInverter(max_read=20, over_max_read=fault) as inverter:
+                    samples = self._stream(inverter, "--pv", "--slow-interval", "0.05")
+                    self._assert_undisturbed(inverter, samples)
+                    wide = [read for read in inverter.input_reads if read[1] > 20]
+                # Two tries each of the fast block and the separate slow one,
+                # however many polls follow.
+                self.assertEqual(sorted(wide), [(33035, 86)] * 2 + [(33057, 94)] * 2)
+
+    def test_a_block_that_gets_no_answer_mid_run_recovers_by_reconnecting(self):
+        """Silence is a dead link, not a refusal: one reconnect, no more reads."""
+        with FakeInverter(over_max_read="stall") as inverter:
+            process = start_stream(
+                *("--host", "127.0.0.1", "--port", str(inverter.port)),
+                *("--interval", "0.05", "--slow-interval", "0.05", "--timeout", "0.1"),
+            )
+            try:
+                assert process.stdout is not None
+                samples = [json.loads(process.stdout.readline()) for _ in range(3)]
+                before = len(inverter.input_reads)
+                inverter.max_read = 20
+                while samples[-1]["error"] is None:
+                    samples.append(json.loads(process.stdout.readline()))
+                inverter.max_read = None
+                during = inverter.input_reads[before:]
+                while samples[-1]["error"] is not None:
+                    samples.append(json.loads(process.stdout.readline()))
+            finally:
+                stop(process)
+        self.assertEqual(samples[-1]["health"]["reconnects"], 1)
+        self.assertEqual(samples[-1]["reading"]["inverter_temperature_c"], 52.4)
+        # Nothing but the usual two blocks went out, before or after the fault.
+        self.assertLessEqual(set(during), {(33073, 78), (33263, 2)})
+
+    def test_the_slow_poll_costs_no_request_of_its_own(self):
+        with FakeInverter() as inverter:
+            samples = self._stream(inverter, "--slow-interval", "0.05")
+            reads = [read for read in inverter.input_reads if 33000 < read[0] < 34000]
+        self.assertGreaterEqual(len(samples), 12)
+        self.assertEqual(set(reads), {(33073, 78), (33263, 2)})
+
+    def test_pv_energy_today_is_read_far_less_often_than_the_slow_poll(self):
+        with FakeInverter() as inverter:
+            samples = self._stream(inverter, "--pv", "--slow-interval", "0.05")
+            reads = [address for address, _ in inverter.input_reads]
+        self.assertGreaterEqual(len(samples), 12)
+        self.assertEqual(reads.count(33035), 1)
+        self.assertGreaterEqual(reads.count(33057), 12)
 
 
 class ProfileRejectionTests(unittest.TestCase):

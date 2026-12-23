@@ -109,6 +109,17 @@ class FakeHypervoltCloud:
         # Stop sending anything, pongs included, without closing: the
         # connection a network blip leaves looking open.
         self.silent = False
+        # Send these bytes for the login ("token") or the charger list
+        # ("chargers") and close, whatever was asked.
+        self.raw_replies: dict[str, bytes] = {}
+        # Accept the websocket, then close it on the first message.
+        self.close_after_login = False
+        # Say that the login is refused, then answer only pings.
+        self.refuse_login = False
+        # Answer the login with this in place of the usual "result", and no more.
+        self.login_answer: dict[str, object] | None = None
+        # Close straight after answering the login.
+        self.close_after_answer = False
         self.token_requests: list[dict[str, str]] = []
         self.applied: list[dict[str, object]] = []
         self._lock = threading.Lock()
@@ -147,9 +158,20 @@ class FakeHypervoltCloud:
             self._sync_conns = []
         for connection in connections:
             try:
+                # Closing alone sends nothing while the serving thread is
+                # blocked reading this socket, so the client never noticed and
+                # the dropped-connection test failed at random.
+                connection.shutdown(socket.SHUT_RDWR)
                 connection.close()
             except OSError:
                 pass
+
+    def send_raw(self, data: bytes) -> None:
+        """Send bytes that need not be a whole frame, or a valid one."""
+        with self._lock:
+            connections = list(self._sync_conns)
+        for connection in connections:
+            connection.sendall(data)
 
     def set_charging(
         self, charging: bool, *, true_milli_amps: int = 0, watt_hours: int = 0
@@ -231,7 +253,10 @@ class FakeHypervoltCloud:
         connection.sendall(response + body)
 
     def _serve_http(self, connection: socket.socket, method: str, path: str, body: bytes) -> None:
-        if method == "POST" and path.startswith("/realms/"):
+        raw = self.raw_replies.get("token" if method == "POST" else "chargers")
+        if raw is not None:
+            connection.sendall(raw)
+        elif method == "POST" and path.startswith("/realms/"):
             self._handle_token(connection, body)
         elif method == "GET" and path.startswith("/users/me"):
             chargers = [{"id": self.charger_id, "model": "Home 3 Pro"}] if self.charger_id else []
@@ -273,15 +298,17 @@ class FakeHypervoltCloud:
         accept = base64.b64encode(
             hashlib.sha1((key + _WEBSOCKET_GUID).encode("ascii")).digest()
         ).decode("ascii")
-        connection.sendall(
-            (
-                "HTTP/1.1 101 Switching Protocols\r\n"
-                "Upgrade: websocket\r\n"
-                "Connection: Upgrade\r\n"
-                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
-            ).encode("ascii")
-        )
+        # Registered under the same lock as the reply, or a client that acts on
+        # the reply at once can drop or push to a list this is not yet in.
         with self._lock:
+            connection.sendall(
+                (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                ).encode("ascii")
+            )
             self._sync_conns.append(connection)
         try:
             reader = _BufferedSocket(connection)
@@ -291,6 +318,8 @@ class FakeHypervoltCloud:
                     return
                 opcode, payload = frame
                 if opcode == 0x8:
+                    return
+                if self.close_after_login:
                     return
                 if self.silent:
                     continue
@@ -315,7 +344,27 @@ class FakeHypervoltCloud:
         except json.JSONDecodeError:
             return
         method = message.get("method")
-        if method == "login":
+        if self.login_answer is not None:
+            if method == "login":
+                answer = {"jsonrpc": "2.0", "id": message.get("id"), **self.login_answer}
+                _send_ws_frame(connection, json.dumps(answer))
+                if self.close_after_answer:
+                    _send_ws_frame(connection, "", opcode=0x8)
+            return
+        if method == "login" or self.refuse_login:
+            if method == "login":
+                _send_ws_frame(
+                    connection,
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": message.get("id", 0),
+                            "result": {"authenticated": not self.refuse_login},
+                        }
+                    ),
+                )
+            if self.refuse_login:
+                return
             # Hypervolt pushes the live session straight after login.
             _send_ws_frame(connection, self._session_message())
             return

@@ -70,7 +70,10 @@ positive when discharging. The menu bar displays imports as positive via
 convention in the data.
 
 **Nullable fields.** `pv_kw` and `pv_today_kwh` are null unless `--pv` is given.
-`meter_voltage_v` is null unless `--meter-voltage` or dynamic control is enabled.
+`meter_voltage_v` is null unless `--meter-voltage` or dynamic control is enabled,
+and while the meter reads a voltage outside 100 to 300 V, as it may in a power
+cut. The rest of the reading is still live then, `error` is null, and
+`voltage_control` says why in `reason` with the state `Suspended`.
 `type_definition` is null on firmware that does not expose register 35000.
 `last_sample_age_s` is null before the first success. `error` carries the last
 failure while the previous good reading is still being served, so a non-null
@@ -96,7 +99,7 @@ optional, so an older read-only poller still decodes.
 | `estimated_voltage_sensitivity_v_per_kw` | Recent measured response estimate, or null |
 | `import_actuator`, `export_actuator` | Register diagnostics described below |
 | `export_write_validated` | Whether matching endpoint evidence permits export writes; UI may use this gate but must not infer it |
-| `import_demand_ceiling_w` | Current import-session demand ceiling; follows estimated external demand plus headroom after discounting settled controller-induced demand (not while import is within 300 W of the ceiling, when the ceiling is what holds demand down), and is re-anchored by a manual limit change, or null outside a session |
+| `import_demand_ceiling_w` | Current import-session demand ceiling; follows estimated external demand plus headroom after discounting settled controller-induced demand (not while import is within 300 W of the ceiling, when the ceiling is what holds demand down), and never exceeds a limit set in the Solis app, or null outside a session |
 | `recent_events` | Up to 20 recent events from the running process. **Present in the first sample and whenever the log has changed since the previous sample; absent otherwise.** Consumers keep the last list they received; the menu-bar app does this in `MonitorStore` |
 | `daily_summary` | Current local-day aggregates, refreshed approximately once a minute, or null |
 | `recovery_note` | Startup recovery explanation, or null |
@@ -126,11 +129,23 @@ reported elsewhere in the envelope. `measured_current_a` is what the car is
 actually drawing, from the charger's session telemetry, and
 `charging_power_kw` is that current at the last meter voltage;
 `session_energy_kwh` is the current session's energy and `telemetry_age_s` the
-seconds since Hypervolt last reported. The four are null until the charger
+seconds since Hypervolt last reported a value. The four are null until the charger
 reports them, and consumers should use `ev_charging`, which fails closed on
 stale telemetry, to decide whether the car is charging. `session_error` is
 always null: Hypervolt retired the session socket it reported on, and session
 telemetry now arrives on the sync socket.
+
+`last_frame_age_s` is the seconds since the link to the charger last delivered
+anything at all, keepalive replies included, and null when nothing ever has;
+it is absent from a poller older than the field. Reported values may stop while
+the car is idle, so a large `telemetry_age_s` alone does not mean a fault:
+with `connected` true and a recent frame the charger is quiet, not lost. On a
+quiet link the only frames are replies to a ping sent every 30 seconds and read
+at the next poll, so this climbs past 30 seconds between them and a consumer
+must allow for that; the poller itself gives up on the link after 90. It
+restarts from an arriving frame, not from a reconnect, so `connected` can be
+true with an old value just after one. It says nothing about whether the car is
+charging: `ev_charging` still decides that.
 
 `octopus_schedule` contains `charge_window_active`, `active_window`,
 `next_window`, `planned_windows`, `lead_time_s`, `fetched_at` and
@@ -146,6 +161,9 @@ and not kept, so it shows the gaps Octopus has replanned; use it to know when
 Octopus is dispatching, for example to price a half-hour or plan around the
 car. It is absent from an older poller. After a failed refresh the previous plan is
 kept and `last_error` says why; `fetched_at` is the last successful refresh.
+`last_error` can also come with a new plan, when one of several devices could not
+be read. Under a hub both are the hub's own: when it last read Octopus, up to 15
+minutes ago, and why it has not since.
 `normal_minimum_voltage_v` / `normal_maximum_voltage_v` are the band held
 outside a charge and `charge_minimum_voltage_v` / `charge_maximum_voltage_v`
 the band held during one, lead-in included, so a consumer can say what a
@@ -156,7 +174,8 @@ Events contain `timestamp`, `state`, `action`, `mode`, `message`, `voltage_v`,
 fields make held, increased, reduced and restored limits explicit without
 parsing prose. Suppressed command proposals are holding samples rather than
 activity events. Manual limit adoption produces a holding event whose previous
-and new limits identify the external change. Populated daily summaries contain `lowest_voltage_v`,
+and new limits identify the external change. A limit set outside the configured
+range is not adopted: its event and the state `Suspended` say so. Populated daily summaries contain `lowest_voltage_v`,
 `highest_voltage_v`, `import_regulating_s`, `export_regulating_s`,
 `emergency_interventions`, `maximum_import_kw`, `maximum_export_kw` and
 `average_grid_kw`. These are observed sample aggregates, not an energy meter.
@@ -170,7 +189,8 @@ flags passed by the app are recognised.
 
 **Cadence.** One object per poll, emitted whether or not the poll succeeded — a
 failed poll re-emits the last good reading with `error` set. Fields sourced from
-the slow poll only change every `--slow-interval`. The top-level `cadence`
+the slow poll only change every `--slow-interval`, and `pv_today_kwh` at most
+once a minute. The top-level `cadence`
 object reports the interval the poller will wait before its next sample and
 whether it is idling.
 

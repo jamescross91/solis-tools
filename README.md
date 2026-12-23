@@ -200,7 +200,9 @@ installation evidence. Ordinary house import remains in standby.
 The default working floor is `215.0 V + 1.5 V`, with a `0.75 V` deadband.
 Increases are cautious (200 W), reductions are faster (500 W or 1 kW near the
 boundary), and raw voltage at or below 215 V immediately requests a 2 kW
-reduction. The limit is clamped to 1–14 kW. A five-second dwell blocks further
+reduction. After such a cut the limit stays under control for up to 10 minutes
+and comes back in steps, even with the battery no longer charging, because it is
+usually the cut that stopped it. The limit is clamped to 1–14 kW. A five-second dwell blocks further
 increases after a command while raw-voltage emergency intervention remains
 available. Telemetry older than four seconds cannot cause an increase; after
 communications loss, three fresh samples are required before optimisation
@@ -236,7 +238,11 @@ its inverter and baseline have been checked and the file migrated or archived;
 never discard an unresolved recovery record merely to enable control.
 
 Every write first durably records a pending command. Lost replies are reconciled
-against the old and intended values before another write is allowed. After an
+against the old and intended values before another write is allowed; any other
+value was set by the household and stands. A limit left reduced by an unclean
+stop is returned once the voltage is clear, in steps if it was cut for the
+voltage, and even if `--maximum-import-kw` or `--maximum-export-kw` has been
+lowered below it since. After an
 unclean restart during charging, the recovered baseline caps further increases
 for two minutes; after that the configured maximum applies again.
 Each import-control session starts with a demand ceiling from its first measured
@@ -271,22 +277,35 @@ the cost of a larger possible jump; export below the 0.5 kW activation
 threshold is not regulated.
 
 The controller checks the active typed limit for changes made in the Solis app.
-A manual import or export adjustment is adopted as both the current value and
-the new restoration baseline, with a fresh settle period; optimisation then
-continues from that value. A final read immediately before every normal write
-prevents a just-made manual change being overwritten between periodic checks.
+A manual import or export adjustment is adopted as the current value, the new
+restoration baseline and the most the controller will set, with a fresh settle
+period. To give the controller its whole range back, set the limit to the
+configured maximum in the Solis app. A limit set outside the configured range
+suspends control of that direction, which resumes when it is back in range. A
+final read before every write, an emergency's included, prevents a just-made
+manual change being overwritten between periodic checks.
 Voltage age is measured from the start of the meter request using a monotonic
-clock. Shutdown takes one more meter reading if the last is older than the 4 s
-freshness window, since a slow data logger can take longer than that per poll.
-Shutdown with stale or recovering telemetry even then leaves the current limit
-and unclean journal intact for later fresh recovery rather than raising power.
+clock. When the voltage behind an increase, or a restore on the way out, has
+passed the 4 s freshness window, the meter is read once more just before the
+write, since a slow data logger can take longer than that per poll. An increase
+that is still refused is held and tried again, without dropping the connection.
+Shutdown without a fresh reading even then leaves the current limit and unclean
+journal intact for the next start to recover rather than raising power.
 
 Stopping the menu-bar poller is asynchronous and keeps draining its output. If
 it has not exited after 15 seconds, the app reports pending restoration and
 retains the process instead of launching another one. Minute-history transactions
 are committed once per minute in steady operation, on meaningful events, and on
 close; an abrupt crash can lose the current uncommitted history, not the separately
-flushed safety journal.
+flushed safety journal. A power cut can also lose the last rows committed, because
+the history does not wait for the disk. While the poller runs, the newest rows are
+in `voltage-history.sqlite3-wal`, so copy the file only once the poller has
+stopped. Reading it needs write access to its folder, which SQLite uses to keep
+that file and `voltage-history.sqlite3-shm`. The folder must be on a local disk, not a network
+share. The history only feeds charts and the daily summary, so
+control never depends on it: a file that is locked, full or read-only is a warning
+and is tried again every minute, and a damaged one is renamed to
+`voltage-history.sqlite3.damaged-<time>` and a new one started.
 
 The control charts identify each series, focus their scales on the relevant
 operating range, label targets and safety boundaries, and show the exact local
@@ -368,7 +387,8 @@ If restoration is deferred, retain the journal and use the same endpoint and
 journal path on a later control-enabled run with fresh telemetry. Starting a
 read-only poller does not recover an unfinished control session. A pending write
 is reconciled only if the live register matches its previous or intended value;
-unexpected values or invalid journals require investigation rather than deletion.
+any other value is taken as the household's own and left in force. Invalid
+journals require investigation rather than deletion.
 
 Legacy unscoped journals cannot establish which inverter they belong to. Before
 archiving one, independently verify that its recorded baseline is restored on
@@ -436,6 +456,8 @@ Hypervolt" form that obtains one for you; from the CLI, obtain one once with:
 hypervolt-login --credentials ~/.local/state/solis-tools/hypervolt.json
 ```
 
+The connection is made in the background, so the first samples show the charger
+as disconnected and a cloud that does not answer cannot delay the readings.
 A lost or stale Hypervolt cloud connection is read as "the car is not
 charging", never guessed as charging: it cannot silently disable the tighter
 voltage protection charging is supposed to get, and a failed command to the
@@ -545,7 +567,7 @@ After a transient communication failure, the dashboard retains the last good rea
 
 ## History graphs and polling
 
-Successful readings are kept for a maximum of six hours. The graphs downsample retained readings to the terminal width and show the observed minimum and maximum.
+Successful readings are kept for a maximum of six hours. The graphs downsample retained readings to the terminal width and show the observed minimum and maximum. Once there are 2000 of them the graphs are redrawn every ten seconds, by when a column covers longer than that; the live readings above them still change with every sample.
 
 The standard graphs are:
 
@@ -558,7 +580,7 @@ The standard graphs are:
 
 Battery history is positive when discharging and negative when charging. Grid history is positive when exporting and negative when importing. Battery SoC remains a live gauge and is deliberately excluded from history.
 
-Power-flow registers are read every `--interval` seconds, or every `--idle-interval` seconds while a stream consumer reports no attention and control is idle. Temperature, inverter state, inverter faults and daily PV energy are refreshed every `--slow-interval` seconds. Each poll reads the registers it needs as one block per register region rather than one request per value, because every request is a full round trip through the data logger: the fast poll is two requests and the slow poll one. A logger that refuses a block is read span by span instead, so the values are the same either way. After a connection failure, reconnect attempts back off from 1 s to 60 s and the health line shows the wait.
+Power-flow registers are read every `--interval` seconds, or every `--idle-interval` seconds while a stream consumer reports no attention and control is idle. Temperature, inverter state and inverter faults are refreshed every `--slow-interval` seconds, and daily PV energy with them but at most once a minute. Each poll reads the registers it needs as one block per register region rather than one request per value, because every request is a full round trip through the data logger: a poll is two requests, with the slower values taken from the same blocks, and a third once a minute for daily PV energy with `--pv`. A logger that refuses a block is read span by span instead, with a separate request for the slower values when they are due, so the values are the same either way. After a connection failure, reconnect attempts back off from 1 s to 60 s and the health line shows the wait.
 
 ## Register assumptions
 
@@ -581,7 +603,7 @@ The monitor uses the Solis hybrid ESINV-33000 **input-register** map. The `mbpol
 | `33149–33150` | `33150–33151` | Battery power, scaled by 1000 |
 | `33263–33264` | `33264–33265` | Grid power, signed and scaled by 1000 |
 
-The fast poll reads raw `33073–33150` (`33057–33150` with `--pv`) and `33263–33264` (`33251–33264` with meter voltage) as two blocks; the slow poll reads `33093–33120` (`33035–33120` with `--pv`) as one. The widest block is 94 registers, inside the Modbus limit of 125. Only the addresses in the table are decoded; the registers between them are read and ignored.
+Each poll reads raw `33073–33150` (`33057–33150` with `--pv`) and `33263–33264` (`33251–33264` with meter voltage) as two blocks. Temperature, state and fault words are inside the first; `33035` is read by itself. A logger that refuses the first block is asked for `33093–33120` (`33035–33120` with `--pv`) separately. The widest block is 94 registers, inside the Modbus limit of 125. Only the addresses in the table are decoded; the registers between them are read and ignored.
 | `35000` | `35001` | Inverter register-family definition, where supported |
 
 Control holding registers use raw PDU addresses directly; they do not use the
@@ -628,6 +650,7 @@ hardware:
 make demo                                                # dashboard against a fake inverter
 python3 fake_inverter.py --port 5020 --drop-after 10      # forces a reconnect
 python3 fake_inverter.py --port 5020 --max-read 20        # refuses block reads
+python3 fake_inverter.py --port 5020 --max-read 20 --over-max-read stall  # never answers them
 python3 fake_inverter.py --port 5020 --corrupt-after 8    # a bad register mid-run
 python3 fake_inverter.py --port 5020 --string-inverter    # the wrong register family
 python3 fake_inverter.py --port 5020 --grid-charging      # a state voltage control acts on
